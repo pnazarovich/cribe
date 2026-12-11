@@ -33,8 +33,16 @@ public final class AskPanel {
     private var hideTask: Task<Void, Never>?
     /// Вопрос на экране и очередь тех, что ждут своей очереди: две плашки друг над другом —
     /// это уже панель, а решать проще по одному.
-    private var current: (AskPrompt, (Bool) -> Void)?
-    private var queue: [(AskPrompt, (Bool) -> Void)] = []
+    private var current: Pending?
+    private var queue: [Pending] = []
+
+    /// Вопрос в очереди или на экране. `slot` — повод, у которого вопрос всегда один: новый
+    /// вопрос того же повода заменяет прежний, а не встаёт за ним (см. `ask(_:replacing:reply:)`).
+    private struct Pending {
+        let prompt: AskPrompt
+        let reply: (Bool) -> Void
+        var slot: String?
+    }
 
     private static let logger = Logger(subsystem: "online.nazarovych.cribe", category: "Panel")
 
@@ -57,8 +65,33 @@ public final class AskPanel {
 
     /// Тот же вопрос, но повод произвольный: плашка одна на все случаи, когда надо нажать.
     public func ask(_ prompt: AskPrompt, reply: @escaping (Bool) -> Void) {
-        guard current?.0 != prompt, !queue.contains(where: { $0.0 == prompt }) else { return }
-        queue.append((prompt, reply))
+        guard current?.prompt != prompt, !queue.contains(where: { $0.prompt == prompt }) else { return }
+        queue.append(Pending(prompt: prompt, reply: reply))
+        showNext()
+    }
+
+    /// Вопрос, который заменяет прежний вопрос того же повода — на экране или в очереди.
+    ///
+    /// Так живёт предложение повторить чистку. Раньше оно шло обычным путём, и одинаковый
+    /// текст вопроса склеивал две разные диктовки: вторая неудача молча выбрасывалась,
+    /// а ответ на первую уходил не той диктовке. Повторять имеет смысл последнюю: прежний
+    /// вопрос снимается без ответа (молчание — не решение), а новый встаёт на его место.
+    public func ask(_ prompt: AskPrompt, replacing slot: String, reply: @escaping (Bool) -> Void) {
+        let fresh = Pending(prompt: prompt, reply: reply, slot: slot)
+        if let index = queue.firstIndex(where: { $0.slot == slot }) {
+            queue[index] = fresh
+            return
+        }
+        guard current?.slot == slot else {
+            queue.append(fresh)
+            showNext()
+            return
+        }
+        // Прежний вопрос на экране — меняем сразу, без ухода и приезда: это тот же повод.
+        current = nil
+        hideTask?.cancel()
+        hideTask = nil
+        queue.insert(fresh, at: 0)
         showNext()
     }
 
@@ -74,7 +107,7 @@ public final class AskPanel {
         guard current == nil, !queue.isEmpty else { return }
         let item = queue.removeFirst()
         current = item
-        presentation.prompt = item.0
+        presentation.prompt = item.prompt
 
         // Окно строится заново на каждый вопрос, и порядок здесь не вкусовой: сначала
         // размер, и только потом содержимое. Наоборот было — и не работало вовсе. Окно
@@ -84,7 +117,7 @@ public final class AskPanel {
         // Пустое место на экране — весь итог. У записки этой беды нет ровно потому, что
         // её окно всегда одного размера.
         panel.orderOut(nil)
-        panel = Self.makeShell(width: Self.capsuleWidth(for: item.0) + Self.margin * 2)
+        panel = Self.makeShell(width: Self.capsuleWidth(for: item.prompt) + Self.margin * 2)
         place()
         install()
         HUDWindow.orderFront(panel, extra: .stationary)
@@ -119,7 +152,7 @@ public final class AskPanel {
         hideTask?.cancel()
         hideTask = nil
         if let accepted {
-            item.1(accepted)
+            item.reply(accepted)
         } else if !queue.isEmpty {
             Self.logger.notice(
                 "Вопрос о правке остался без ответа — снимаем и остальные \(self.queue.count, privacy: .public)"
@@ -237,6 +270,22 @@ public struct AskPrompt: Equatable, Sendable {
         accept: "Ещё раз",
         refuse: "Не надо"
     )
+
+    /// То же для переводящей диктовки: там тем же вызовом потерян не лоск, а сам перевод,
+    /// и в поле уехал русский текст. Сказать «без AI-чистки» значило бы соврать о главном.
+    public static let retryTranslation = AskPrompt(
+        question: "Перевода нет — вставлен оригинал. Перевести ещё раз?",
+        accept: "Ещё раз",
+        refuse: "Не надо"
+    )
+
+    /// Повод, под которым живёт предложение повтора (см. `AskPanel.ask(_:replacing:reply:)`).
+    public static let retrySlot = "cleanup-retry"
+
+    /// Вопрос под конкретный повтор.
+    public static func retry(translating: Bool) -> AskPrompt {
+        translating ? retryTranslation : retryCleanup
+    }
 }
 
 enum AskLayout {

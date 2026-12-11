@@ -146,6 +146,7 @@ private struct HistoryRow: View {
             if let warning { caption(warning, warning: true) }
             if isExpanded {
                 caption(recordingNote, warning: false)
+                if let original = item.original { originalBlock(original) }
                 if let translation = model.translation { translationBlock(translation) }
                 if let failure = model.translateFailure { caption(failure, warning: true) }
             }
@@ -268,6 +269,24 @@ private struct HistoryRow: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         // Плоская заливка, не второе стекло: строка сама уже стеклянная плашка.
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    /// Оригинал переводной диктовки (правый ⌥): в строке лежит перевод, а сказанное — здесь,
+    /// рядом с ним, чтобы его можно было сверить и скопировать и через день.
+    private func originalBlock(_ original: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Оригинал — \(item.language.displayName)")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Text(original)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Скопировать оригинал") { HistoryModel.copy(original) }
+                .font(.callout)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
@@ -432,11 +451,17 @@ final class HistoryModel: ObservableObject {
         Task {
             defer { busyItem = nil }
             do {
-                let text = try await controller.retranscribe(item: item)
+                let result = try await controller.retranscribe(item: item)
                 // Раскрытая строка держит свой черновик: без этой строки он остался бы
                 // прежним и следующей же правкой затёр бы то, что только что разобралось.
-                if expanded == item.id { draft = text }
-                note = "Готово — новый текст скопирован в буфер обмена."
+                if expanded == item.id { draft = result.text }
+                // Чистка или перевод не удались — текст есть, но хуже обычного: так и говорим.
+                if let caveat = result.note {
+                    noteIsError = true
+                    note = "Готово, но \(caveat). Текст в буфере обмена."
+                } else {
+                    note = "Готово — новый текст скопирован в буфер обмена."
+                }
             } catch {
                 noteIsError = true
                 note = "Не вышло: \(error.localizedDescription)"

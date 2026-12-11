@@ -79,6 +79,22 @@ final class HistoryStoreTests: XCTestCase {
 
         XCTAssertEqual(store.items.first?.text, "старая диктовка")
         XCTAssertNil(store.items.first?.audio)
+        XCTAssertNil(store.items.first?.original, "у старой истории оригинала нет — и это не ошибка")
+    }
+
+    /// Переводная диктовка помнит сказанное: оригинал переживает перезапуск, правку текста
+    /// и вытеснение записи с диска.
+    func testOriginalOfTranslatedDictationSurvives() throws {
+        let store = HistoryStore(defaults: defaults)
+        let id = try XCTUnwrap(store.add("Hello world", language: .ru, audio: "1.wav", seconds: 3, original: " привет мир "))
+
+        store.replace(id: id, text: "Hello, world!")
+        store.forgetAudio { _ in false }
+        let reloaded = HistoryStore(defaults: defaults)
+
+        XCTAssertEqual(reloaded.items.first?.text, "Hello, world!")
+        XCTAssertEqual(reloaded.items.first?.original, "привет мир")
+        XCTAssertNil(reloaded.items.first?.audio)
     }
 
     /// Кольцо истории прежнее: 20 записей, новые сверху.

@@ -113,6 +113,9 @@ public struct TextDelivery: Sendable {
     public var fieldText: @Sendable () -> String?
     /// Подготовить приложение впереди к вопросу о фокусе — в начале записи.
     public var prepareFocus: @Sendable () -> Void
+    /// Что стоит перед курсором — решает, нужен ли пробел перед вставкой. Только чтение,
+    /// поэтому умолчание безопасно: «не прочитан» значит вставку как раньше.
+    public var caretContext: @Sendable () -> CaretContext
 
     public init(
         focus: @escaping @Sendable () -> FocusVerdict,
@@ -120,7 +123,8 @@ public struct TextDelivery: Sendable {
         copy: @escaping @Sendable (String) -> Void,
         replace: @escaping @Sendable (String) -> InsertOutcome,
         fieldText: @escaping @Sendable () -> String?,
-        prepareFocus: @escaping @Sendable () -> Void = {}
+        prepareFocus: @escaping @Sendable () -> Void = {},
+        caretContext: @escaping @Sendable () -> CaretContext = { .unknown }
     ) {
         self.focus = focus
         self.insert = insert
@@ -128,6 +132,7 @@ public struct TextDelivery: Sendable {
         self.replace = replace
         self.fieldText = fieldText
         self.prepareFocus = prepareFocus
+        self.caretContext = caretContext
     }
 
     public static let system = TextDelivery(
@@ -136,6 +141,7 @@ public struct TextDelivery: Sendable {
         copy: { TextInserter.copy($0) },
         replace: { TextInserter.replace($0) },
         fieldText: { EditWatcher.fieldText() },
-        prepareFocus: { FocusedFieldDetector.openAccessibilityOfFrontmostApp() }
+        prepareFocus: { FocusedFieldDetector.openAccessibilityOfFrontmostApp() },
+        caretContext: { InsertionSpacing.currentContext() }
     )
 }

@@ -280,9 +280,10 @@ final class GPTProtocolTests: XCTestCase {
 
     /// Модель одна на оба бэкенда и выбрана замером, а не режимом доступа.
     func testDefaultModelIsTheMeasuredWinner() {
-        XCTAssertEqual(GPTConfig.defaultModel, "gpt-6-sol")
-        XCTAssertEqual(GPTConfig(mode: .codex).model, "gpt-6-sol")
-        XCTAssertEqual(GPTConfig(mode: .apiKey).model, "gpt-6-sol")
+        XCTAssertEqual(GPTConfig.defaultModel, "gpt-6.2-sol")
+        XCTAssertEqual(GPTConfig(mode: .codex).model, "gpt-6.2-sol")
+        XCTAssertEqual(GPTConfig(mode: .apiKey).model, "gpt-6.2-sol")
+        XCTAssertTrue(GPTProtocol.supportsReasoning(model: "gpt-6.2-sol", mode: .apiKey))
         XCTAssertEqual(GPTConfig.defaultEffort, "low")
     }
 

@@ -408,8 +408,7 @@ public enum PostProcessor {
     /// Fast включён у владельца и у него работает, но приложение стоит и у других людей,
     /// а доступен ли режим на любом тарифе ChatGPT — нигде не сказано. Отклони его сервер,
     /// чистка падала бы у них на каждой диктовке. Поэтому отказ, похожий на отказ именно
-    /// в Fast, тут же повторяется без него, и до перезапуска Fast больше не просим —
-    /// чтобы не платить лишним запросом за каждую диктовку.
+    /// в Fast, тут же повторяется без него (см. `fallingBackFromFast`).
     static func respondFallingBackFromFast(
         config: GPTConfig,
         instructions: String,
@@ -417,37 +416,104 @@ public enum PostProcessor {
         cacheKey: String,
         onFirstText: @escaping @Sendable () -> Void
     ) async throws -> String {
-        var tiered = config
-        if FastRefusal.shared.isRefused { tiered.serviceTier = nil }
-        do {
-            return try await GPTClient(config: tiered).respond(
-                instructions: instructions, input: input, cacheKey: cacheKey, onFirstText: onFirstText
-            )
-        } catch where tiered.serviceTier != nil && refusesFast(error) {
-            FastRefusal.shared.refuse()
-            logger.notice("GPT: сервер отклонил режим Fast — дальше без него: \(error.localizedDescription, privacy: .public)")
-            var plain = tiered
-            plain.serviceTier = nil
-            return try await GPTClient(config: plain).respond(
+        try await fallingBackFromFast(config: config) { tier in
+            try await GPTClient(config: tier).respond(
                 instructions: instructions, input: input, cacheKey: cacheKey, onFirstText: onFirstText
             )
         }
     }
 
-    /// Похоже ли на отказ именно в Fast: повтором не лечится, и это не лимит аккаунта,
-    /// не авторизация и не ответ, оборванный самой моделью. Ошибиться тут в сторону
-    /// «отказ» дёшево — дальше просто без Fast, то есть как было до него.
+    /// Решение «просить ли Fast» отдельно от сети — ради тестов.
+    ///
+    /// Запоминаем отказ осторожно, потому что ошибка тут дорогая: без Fast чистка идёт
+    /// около 5 с против 1,5 (см. `AppSettings.serviceTier`), а приложение живёт неделями.
+    /// Раньше любой отказ (403 от защиты chatgpt.com, 400, фильтр содержимого) выключал Fast
+    /// до перезапуска, причём ещё до того, как запрос без Fast хоть что-то показал. Теперь
+    /// отказ запоминается, только если сервер говорил именно об уровне обслуживания И без
+    /// Fast тот же запрос прошёл, — и лишь на `FastRefusal.duration`, а не навсегда.
+    static func fallingBackFromFast(
+        config: GPTConfig,
+        refusal: FastRefusal = .shared,
+        send: @Sendable (GPTConfig) async throws -> String
+    ) async throws -> String {
+        let ladder = tierLadder(from: config.serviceTier).filter { tier in
+            tier.map { !refusal.isRefused($0) } ?? true
+        }
+        // Уровни, в которых сервер отказал по пути вниз, — запомним их, только если
+        // ступенью ниже запрос прошёл (иначе дело было не в уровне).
+        var refused: [(tier: String, error: Error)] = []
+        for (step, tier) in ladder.enumerated() {
+            var attempt = config
+            attempt.serviceTier = tier
+            do {
+                let answer = try await send(attempt)
+                for refusedTier in refused where concernsTier(refusedTier.error) {
+                    refusal.refuse(refusedTier.tier)
+                    logger.notice(
+                        "GPT: уровень \(refusedTier.tier, privacy: .public) отклонён, ниже прошло — не просим его \(Int(FastRefusal.duration / 60), privacy: .public) мин"
+                    )
+                }
+                return answer
+            } catch let error where tier != nil && step < ladder.count - 1 && refusesFast(error) {
+                logger.notice(
+                    "GPT: запрос с уровнем \(tier ?? "-", privacy: .public) отклонён — пробую ниже: \(error.localizedDescription, privacy: .public)"
+                )
+                refused.append((tier ?? "", error))
+            }
+        }
+        // Недостижимо: последняя ступень — обычный уровень, и её ошибка уходит выше.
+        throw GPTClientError.empty
+    }
+
+    /// Ступени уровней обслуживания сверху вниз: Ultrafast → Fast → обычный.
+    /// Ultrafast есть не у всех моделей и тарифов — отказ в нём не должен стоить Fast.
+    static func tierLadder(from tier: String?) -> [String?] {
+        switch tier {
+        case nil: return [nil]
+        case "ultrafast": return ["ultrafast", "priority", nil]
+        case let other: return [other, nil]
+        }
+    }
+
+    /// Стоит ли повторить запрос без Fast: повтором не лечится, и это не лимит аккаунта,
+    /// не авторизация, не отказ по содержимому и не ответ, оборванный самой моделью.
+    /// Повторить дёшево (один лишний запрос), а запоминается отказ отдельно и строже —
+    /// см. `concernsTier`.
     static func refusesFast(_ error: Error) -> Bool {
         guard !isRetryable(error), let error = error as? GPTClientError else { return false }
         switch error {
         case .http(let status, let body):
-            return status != 401 && !isAllowance(body)
+            if status == 401 || isAllowance(body) || isContentRefusal(body) { return false }
+            // 403 — чаще всего защита chatgpt.com от ботов: без Fast она не пропустит так же.
+            if status == 403 { return concernsTier(error) }
+            return true
         case .stream(let message, let code):
             if code == "incomplete" || code.map(isAllowance) == true { return false }
+            if code.map(isContentRefusal) == true || isContentRefusal(message) { return false }
             return !isAllowance(message)
         case .empty, .missingAPIKey:
             return false
         }
+    }
+
+    /// Говорит ли ошибка об уровне обслуживания. Только такой отказ запоминается.
+    static func concernsTier(_ error: Error) -> Bool {
+        guard let error = error as? GPTClientError else { return false }
+        let text: String
+        switch error {
+        case .http(_, let body): text = body
+        case .stream(let message, let code): text = message + " " + (code ?? "")
+        case .empty, .missingAPIKey: return false
+        }
+        let lowered = text.lowercased()
+        return ["tier", "priority", "fast mode", "ultrafast"].contains { lowered.contains($0) }
+    }
+
+    /// Отказ по содержимому диктовки: без Fast он повторится слово в слово.
+    private static func isContentRefusal(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        return ["invalid_prompt", "content_filter", "content_policy", "moderation", "flagged"]
+            .contains { lowered.contains($0) }
     }
 
     /// Стоит ли повторять — те же правила, что у официального клиента Codex.
@@ -594,21 +660,43 @@ private extension Duration {
     }
 }
 
-/// Отклонял ли сервер режим Fast в этом запуске.
+/// Отклонял ли сервер режим Fast недавно.
+///
+/// С истечением, а не до перезапуска: приложение в строке состояния живёт неделями,
+/// а отказ мог быть временным (сервер, тариф, разовая ошибка). Через полчаса Fast
+/// пробуем снова — это один лишний запрос, а выигрыш — три секунды на каждой диктовке.
 final class FastRefusal: @unchecked Sendable {
     static let shared = FastRefusal()
-    private let lock = NSLock()
-    private var refused = false
+    /// Сколько не просить Fast после подтверждённого отказа.
+    static let duration: TimeInterval = 30 * 60
 
-    var isRefused: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return refused
+    private let lock = NSLock()
+    private let now: @Sendable () -> Date
+    /// Отказ помнится по каждому уровню отдельно: если тариф не пускает в Ultrafast,
+    /// это не повод бросать и Fast.
+    private var refusedUntil: [String: Date] = [:]
+
+    init(now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
     }
 
-    func refuse() {
+    /// Отказано ли в обычном Fast (`priority`).
+    var isRefused: Bool { isRefused("priority") }
+
+    func isRefused(_ tier: String) -> Bool {
         lock.lock()
-        refused = true
+        defer { lock.unlock() }
+        guard let until = refusedUntil[tier] else { return false }
+        if now() >= until {
+            refusedUntil[tier] = nil
+            return false
+        }
+        return true
+    }
+
+    func refuse(_ tier: String = "priority") {
+        lock.lock()
+        refusedUntil[tier] = now().addingTimeInterval(Self.duration)
         lock.unlock()
     }
 }

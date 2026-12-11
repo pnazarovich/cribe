@@ -13,7 +13,7 @@ public struct GPTConfig: Sendable {
     /// "none" | "minimal" | "low" | "medium" | "high"
     public var effort: String
     /// Уровень обслуживания: `nil` — обычный, `"priority"` — режим Fast официального
-    /// клиента Codex (быстрее, но расходует больше лимита).
+    /// клиента Codex (быстрее, но расходует больше лимита), `"ultrafast"` — ещё быстрее.
     public var serviceTier: String? = nil
 
     public static let defaultEffort = "low"
@@ -31,7 +31,12 @@ public struct GPTConfig: Sendable {
     ///
     /// Остаётся полем `model`, а не константой в клиенте, чтобы CLI мог подставить другую
     /// ради следующего такого замера.
-    public static let defaultModel = "gpt-6-sol"
+    ///
+    /// 2026-12-11: `gpt-6.2-sol`. Каталог Codex сделал её основной, а `gpt-6-sol` пометил
+    /// устаревшей. Замер на 20 записях по два прогона против `gpt-6-sol`, `gpt-6.2-sol`
+    /// с Fast и `gpt-6.1-sol`: ни одного сбоя, качество чистки на равных, а с Ultrafast она
+    /// быстрее всех и без хвостов (медиана 1,17 с, худший 1,8 с против 10,3 у прежней).
+    public static let defaultModel = "gpt-6.2-sol"
 
     public init(mode: GPTAuthMode = .codex, model: String? = nil, effort: String = GPTConfig.defaultEffort) {
         self.mode = mode
@@ -67,8 +72,9 @@ public enum GPTClientError: LocalizedError, Sendable {
 enum GPTProtocol {
     /// Версия официального клиента, которой мы представляемся. От неё зависит, какие модели
     /// бэкенд вообще покажет: с 0.146.0 список кончался на `gpt-5.6-*`, а `gpt-6-*` требуют
-    /// не ниже 0.155.0. Проверено запросом 2026-10-18.
-    static let clientVersion = "0.163.0"
+    /// не ниже 0.155.0. Проверено запросом 2026-10-18. 0.171.0 — версия официального
+    /// клиента на 2026-12-11, когда вышли `gpt-6.1-*` и `gpt-6.2-*`.
+    static let clientVersion = "0.171.0"
     static let userAgent = "codex_cli_rs/\(clientVersion) (Mac OS 26.5.1; arm64) Terminal"
     static let originator = "codex_cli_rs"
 
@@ -130,6 +136,37 @@ enum GPTProtocol {
             body["include"] = ["reasoning.encrypted_content"]
         }
         return body
+    }
+
+    /// HTTP 401 от Codex — один раз обновить токен принудительно и повторить запрос.
+    ///
+    /// Токен обновляется сам только у самого срока (`CodexProtocol.needsRefresh`). Если
+    /// сервер отозвал его раньше (выход на всех устройствах, смена пароля), без этого
+    /// каждая диктовка днями уезжала бы «без AI-чистки» с одним только «HTTP 401».
+    /// Ровно один повтор, без цикла. Не обновилось — наружу уходит ошибка самого обновления
+    /// (она и говорит «переавторизуйтесь»); обновилось, а сервер снова отвечает 401 —
+    /// это уже не про срок токена, и человеку честнее сказать то же самое.
+    ///
+    /// `rejectedAfterReauth` — отметить, что свежий токен тоже отвергнут. Без отметки каждая
+    /// следующая диктовка проходила бы весь круг заново: 401, обмен токена (с ротацией
+    /// refresh_token) и снова 401 — три сетевых вызова ради заведомо той же ошибки.
+    static func retryingOnceAfterReauth<T>(
+        enabled: Bool,
+        _ send: () async throws -> T,
+        reauth: () async throws -> Void,
+        rejectedAfterReauth: () async -> Void = {}
+    ) async throws -> T {
+        do {
+            return try await send()
+        } catch GPTClientError.http(401, _) where enabled {
+            try await reauth()
+            do {
+                return try await send()
+            } catch GPTClientError.http(401, _) {
+                await rejectedAfterReauth()
+                throw CodexAuthError.reauthRequired("HTTP 401 после обновления токена")
+            }
+        }
     }
 
     static func codexModels(from data: Data) throws -> [String] {
@@ -285,6 +322,27 @@ public actor GPTClient {
         cacheKey: String? = nil,
         onFirstText: (@Sendable () -> Void)? = nil
     ) async throws -> String {
+        try await GPTProtocol.retryingOnceAfterReauth(enabled: config.mode == .codex) {
+            try await respondOnce(
+                instructions: instructions, input: input, cacheKey: cacheKey, onFirstText: onFirstText
+            )
+        } reauth: {
+            try await CodexAuth.shared.forceRefresh(rejecting: lastCodexToken)
+        } rejectedAfterReauth: {
+            await CodexAuth.shared.markRejectedAfterRefresh(lastCodexToken)
+        }
+    }
+
+    /// Токен, с которым ушёл последний запрос Codex: на 401 обновлять надо именно его,
+    /// а не тот, что параллельный запрос уже успел заменить.
+    private var lastCodexToken: String?
+
+    private func respondOnce(
+        instructions: String,
+        input: String,
+        cacheKey: String?,
+        onFirstText: (@Sendable () -> Void)?
+    ) async throws -> String {
         var request = URLRequest(
             url: config.mode == .codex ? GPTProtocol.codexResponsesURL : GPTProtocol.apiResponsesURL
         )
@@ -329,6 +387,7 @@ public actor GPTClient {
 
     private func applyCodexHeaders(_ request: inout URLRequest, accept: String, session: String) async throws {
         let (token, accountId) = try await CodexAuth.shared.validAccessToken()
+        lastCodexToken = token
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-ID")
         request.setValue(GPTProtocol.originator, forHTTPHeaderField: "originator")

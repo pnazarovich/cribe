@@ -11,6 +11,10 @@ public struct HistoryItem: Codable, Identifiable, Sendable {
     public let audio: String?
     /// Длительность записи в секундах.
     public let seconds: Double?
+    /// Сказанное на языке диктовки, если в `text` лежит перевод (правый ⌥). nil — диктовка
+    /// без перевода. Без этого поля оригинал жил только в памяти до следующей диктовки,
+    /// и через день не было видно, что человек на самом деле сказал.
+    public let original: String?
 
     public init(
         id: UUID = UUID(),
@@ -18,7 +22,8 @@ public struct HistoryItem: Codable, Identifiable, Sendable {
         text: String,
         language: Language,
         audio: String? = nil,
-        seconds: Double? = nil
+        seconds: Double? = nil,
+        original: String? = nil
     ) {
         self.id = id
         self.date = date
@@ -26,11 +31,21 @@ public struct HistoryItem: Codable, Identifiable, Sendable {
         self.language = language
         self.audio = audio
         self.seconds = seconds
+        self.original = original
     }
 
-    /// Та же запись с другим текстом — результат повторного распознавания.
+    /// Та же запись с другим текстом — результат повторного распознавания или правки.
+    /// Оригинал переводной строки при этом сохраняется.
     public func replacing(text: String) -> HistoryItem {
-        HistoryItem(id: id, date: date, text: text, language: language, audio: audio, seconds: seconds)
+        replacing(text: text, original: original)
+    }
+
+    /// Та же запись с другим текстом и оригиналом.
+    public func replacing(text: String, original: String?) -> HistoryItem {
+        HistoryItem(
+            id: id, date: date, text: text, language: language,
+            audio: audio, seconds: seconds, original: original
+        )
     }
 }
 
@@ -62,12 +77,19 @@ public final class HistoryStore: ObservableObject {
         _ text: String,
         language: Language,
         audio: String? = nil,
-        seconds: Double? = nil
+        seconds: Double? = nil,
+        original: String? = nil
     ) -> UUID? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let item = HistoryItem(text: trimmed, language: language, audio: audio, seconds: seconds)
+        let item = HistoryItem(
+            text: trimmed,
+            language: language,
+            audio: audio,
+            seconds: seconds,
+            original: original?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         items.insert(item, at: 0)
         if items.count > Self.limit {
             items.removeLast(items.count - Self.limit)
@@ -96,6 +118,16 @@ public final class HistoryStore: ObservableObject {
         save()
     }
 
+    /// Заменяет и текст, и оригинал — повтор переводной строки обновляет оба.
+    public func replace(id: UUID, text: String, original: String?) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index] = items[index].replacing(
+            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            original: original?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        save()
+    }
+
     /// Забывает про записи, которых на диске уже нет: кольцо коротко, а история длинная,
     /// и кнопка «распознать заново» не должна вести в никуда.
     public func forgetAudio(missing exists: (String) -> Bool) {
@@ -108,7 +140,8 @@ public final class HistoryStore: ObservableObject {
                 text: item.text,
                 language: item.language,
                 audio: nil,
-                seconds: item.seconds
+                seconds: item.seconds,
+                original: item.original
             )
             changed = true
         }

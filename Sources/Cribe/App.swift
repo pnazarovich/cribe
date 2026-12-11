@@ -137,6 +137,10 @@ final class AppCore: ObservableObject {
         Task.detached(priority: .utility) {
             try? await engine.prepare(language: language) { _ in }
         }
+        // VAD — тем же заходом: запись стартует только после него, и первая диктовка после
+        // запуска иначе ждала бы его с закрытым микрофоном уже после чайма старта.
+        let controller = self.controller
+        Task { await controller.prewarmVad() }
     }
 
     /// Панель и глобальные хоткеи поднимаются после старта NSApplication.
@@ -163,9 +167,10 @@ final class AppCore: ObservableObject {
         // Чистка не удалась, а текст уже в поле: предлагаем сделать её ещё раз. Осечка
         // тут почти всегда сетевая, и второй заход обычно проходит — но решает человек,
         // потому что заменять текст в чужом поле без спроса нельзя.
+        // Повод один на все неудачи: новая заменяет висящее предложение, а не теряется за ним.
         controller.onCleanupFailed = { [weak self] retry in
             guard let self else { return }
-            asks.ask(.retryCleanup) { accepted in
+            asks.ask(.retry(translating: retry.translating), replacing: AskPrompt.retrySlot) { accepted in
                 guard accepted else { return }
                 Task { @MainActor in
                     let outcome = await self.controller.retryCleanup(retry)

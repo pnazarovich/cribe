@@ -268,8 +268,13 @@ public final class AppSettings: ObservableObject {
     ///
     /// С API-ключом не включаем: там Fast вдвое дороже деньгами, а без него и так быстро,
     /// и платить за это без спроса чужим ключом незачем.
+    ///
+    /// С 2026-12-11 просим Ultrafast — он появился у `gpt-6.2-sol`. Замер на 20 своих
+    /// записях по два прогона: медиана 1,17 с против 1,38 у Fast на той же модели и 1,33
+    /// у прежней `gpt-6-sol` с Fast; худший вызов 1,8 с против 2,5 и 10,3. Если тариф
+    /// или модель Ultrafast не дают, `PostProcessor.tierLadder` спускается на Fast.
     static func serviceTier(for mode: GPTAuthMode) -> String? {
-        mode == .codex ? "priority" : nil
+        mode == .codex ? "ultrafast" : nil
     }
 
     public init(defaults: UserDefaults = .standard) {

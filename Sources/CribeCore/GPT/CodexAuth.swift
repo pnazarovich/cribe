@@ -223,6 +223,36 @@ public actor CodexAuth {
         return (refreshed.accessToken, refreshed.accountId)
     }
 
+    /// Обновить токен вне очереди: сервер ответил 401 на токен, срок которого ещё не вышел.
+    ///
+    /// `rejected` — токен, который отвергли. Если в связке уже другой (параллельный запрос
+    /// успел обновить), второй обмен не делаем: он лишь ротировал бы refresh_token зря.
+    /// Обновление идёт тем же склеенным путём, что и плановое, — см. `refreshInFlight`.
+    public func forceRefresh(rejecting rejected: String?) async throws {
+        guard let tokens = loadTokens() else { throw CodexAuthError.notAuthorized }
+        if let rejected, tokens.accessToken != rejected { return }
+        // Этот токен уже получен обновлением вне очереди и всё равно отвергнут: дело не в
+        // сроке (аккаунт без доступа к Codex, чужой workspace). Новый обмен дал бы тот же
+        // 401 и лишь ротировал refresh_token — сразу просим войти заново.
+        if let rejected, rejected == rejectedAfterRefresh {
+            throw CodexAuthError.reauthRequired("HTTP 401 после обновления токена")
+        }
+        Self.logger.notice("Codex ответил 401 на действующий токен — обновляю вне очереди")
+        _ = try await coalescedRefresh(tokens)
+    }
+
+    /// Свежий токен после обновления вне очереди сервер тоже отверг. Запоминаем только в
+    /// памяти и только сам токен: любой новый (плановое обновление, повторный вход,
+    /// перезапуск) сбрасывает отметку сам, без отдельной очистки.
+    public func markRejectedAfterRefresh(_ token: String?) {
+        guard let token else { return }
+        Self.logger.notice("Codex отверг и обновлённый токен — до нового токена обмен не повторяю")
+        rejectedAfterRefresh = token
+    }
+
+    /// См. `markRejectedAfterRefresh`.
+    private var rejectedAfterRefresh: String?
+
     // MARK: - Внутреннее
 
     /// Одно обновление на всех: задача регистрируется синхронно (между проверкой и записью

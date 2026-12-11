@@ -173,12 +173,18 @@ public enum FocusedFieldDetector {
             return nil
         }
         chromiumAnswered = openAccessibilityOfFrontmostApp()
-        guard chromiumAnswered,
-              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        else { return nil }
+        // Приложение спрашиваем напрямую ВСЕГДА, а не только когда оно приняло просьбу.
+        // ChatGPT (com.openai.codex) — голый Chromium, не Electron: обе просьбы о дереве он
+        // отклоняет («не поддерживаю», «не реализовано»), а системный вопрос о фокусе у него
+        // пустой. Но если спросить само приложение, оно отвечает полем — `AXTextArea`
+        // (проба 2026-11-20). Прежде этот вопрос задавался только принявшим просьбу,
+        // и ChatGPT до него не доходил: «поля нет» → карточка.
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, messagingTimeout)
-        for attempt in 0..<2 {
+        // Принявшему просьбу дереву нужны десятки миллисекунд — ему вторая попытка.
+        // Остальным хватает одного вопроса: ответ у них либо есть сразу, либо его нет.
+        for attempt in 0..<(chromiumAnswered ? 2 : 1) {
             if attempt > 0 { Thread.sleep(forTimeInterval: 0.08) }
             if outOfTime() { return nil }
             var focused: CFTypeRef?

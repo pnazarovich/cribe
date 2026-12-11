@@ -77,6 +77,11 @@ public final class EditWatcher: @unchecked Sendable {
     private var previous: String?
     /// Что менялось в поле и на каких секундах.
     private var changes: [FieldChange] = []
+    /// Номер наблюдения. Такт прошлого наблюдения, уже стоящий в очереди, иначе проснулся бы
+    /// поверх нового: его проверка «поле под наблюдением» проходит и на чужом наблюдении.
+    /// Он вёл бы новое поле своими часами и закрывал бы его по своему окну — через пару
+    /// секунд вместо пятнадцати. Растёт только на `queue`.
+    private var generation = 0
 
     public init(
         access: FieldAccess = .system,
@@ -101,40 +106,57 @@ public final class EditWatcher: @unchecked Sendable {
         recognized: String,
         then handle: @escaping @Sendable (FieldObservation) -> Void
     ) {
-        collect(handle)
-        queue.asyncAfter(deadline: .now() + Self.settleDelay) { [self] in
-            // Каждый отказ называется вслух и на уровне `.notice` — то есть ложится на диск.
-            // Приём молчал во всех пяти местах разом, и по этой тишине нельзя было отличить
-            // «поле не отдаёт текст» от «человек ничего не правил». Первый разбор жалобы
-            // на неработающее автодобавление упёрся ровно в это.
-            guard let field = access.focused() else {
-                Self.logger.notice("Правки: фокуса нет — наблюдение не начато")
-                return
+        queue.async { [self] in
+            // Новое наблюдение начинается здесь: всё, что запланировано прошлым, — уже чужое.
+            generation += 1
+            let mine = generation
+            if element != nil { finish(handle) }
+            queue.asyncAfter(deadline: .now() + Self.settleDelay) { [self] in
+                // Пока ждали вставку, началось ещё более новое наблюдение — это уже не наше.
+                guard generation == mine else { return }
+                settle(inserted: text, recognized: recognized, generation: mine, handle: handle)
             }
-            guard let value = access.text(field) else {
-                Self.logger.notice(
-                    "Правки: поле не отдаёт содержимое (\(Self.frontmostApp(), privacy: .public)) — наблюдение не начато"
-                )
-                return
-            }
-            guard let point = Self.baseline(value: value, inserted: text) else {
-                // Вставленного текста в поле нет: либо оно не отдаёт содержимое, либо текст
-                // уехал не туда. Наблюдать не за чем.
-                Self.logger.notice(
-                    "Правки: вставленного текста в поле не видно (\(Self.frontmostApp(), privacy: .public)) — наблюдение не начато"
-                )
-                return
-            }
-            Self.logger.notice(
-                "Правки: наблюдаю поле в \(Self.frontmostApp(), privacy: .public)"
-            )
-            element = field
-            baseline = point
-            previous = point
-            inserted = text
-            recognizedText = recognized
-            poll(elapsed: 0, handle: handle)
         }
+    }
+
+    /// Снять точку отсчёта и начать такты. Только на `queue`.
+    private func settle(
+        inserted text: String,
+        recognized: String,
+        generation mine: Int,
+        handle: @escaping @Sendable (FieldObservation) -> Void
+    ) {
+        // Каждый отказ называется вслух и на уровне `.notice` — то есть ложится на диск.
+        // Приём молчал во всех пяти местах разом, и по этой тишине нельзя было отличить
+        // «поле не отдаёт текст» от «человек ничего не правил». Первый разбор жалобы
+        // на неработающее автодобавление упёрся ровно в это.
+        guard let field = access.focused() else {
+            Self.logger.notice("Правки: фокуса нет — наблюдение не начато")
+            return
+        }
+        guard let value = access.text(field) else {
+            Self.logger.notice(
+                "Правки: поле не отдаёт содержимое (\(Self.frontmostApp(), privacy: .public)) — наблюдение не начато"
+            )
+            return
+        }
+        guard let point = Self.baseline(value: value, inserted: text) else {
+            // Вставленного текста в поле нет: либо оно не отдаёт содержимое, либо текст
+            // уехал не туда. Наблюдать не за чем.
+            Self.logger.notice(
+                "Правки: вставленного текста в поле не видно (\(Self.frontmostApp(), privacy: .public)) — наблюдение не начато"
+            )
+            return
+        }
+        Self.logger.notice(
+            "Правки: наблюдаю поле в \(Self.frontmostApp(), privacy: .public)"
+        )
+        element = field
+        baseline = point
+        previous = point
+        inserted = text
+        recognizedText = recognized
+        poll(elapsed: 0, generation: mine, handle: handle)
     }
 
     /// Заглядывает в поле раз в `pollInterval` всё окно наблюдения и копит происходящее.
@@ -149,10 +171,15 @@ public final class EditWatcher: @unchecked Sendable {
     /// сделанная на четвёртой секунде, обязана дожить до конца окна, даже если человек
     /// печатал рядом. Изменения такта считаются от прошлого снимка: только так видно,
     /// что произошло именно в эти две секунды, — а это и есть довод о времени.
-    private func poll(elapsed: TimeInterval, handle: @escaping @Sendable (FieldObservation) -> Void) {
+    private func poll(
+        elapsed: TimeInterval,
+        generation mine: Int,
+        handle: @escaping @Sendable (FieldObservation) -> Void
+    ) {
         queue.asyncAfter(deadline: .now() + pollInterval) { [self] in
-            // Наблюдение закрыли (следующая диктовка) — этот такт уже ничей.
-            guard let field = element, let before = baseline, let text = inserted else { return }
+            // Наблюдение закрыли или заменили новым (следующая диктовка) — этот такт ничей.
+            guard generation == mine,
+                  let field = element, let before = baseline, let text = inserted else { return }
             let moment = elapsed + pollInterval
 
             guard let now = access.text(field) else {
@@ -188,7 +215,7 @@ public final class EditWatcher: @unchecked Sendable {
                 finish(handle)
                 return
             }
-            poll(elapsed: moment, handle: handle)
+            poll(elapsed: moment, generation: mine, handle: handle)
         }
     }
 

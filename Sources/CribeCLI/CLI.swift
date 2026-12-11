@@ -17,6 +17,8 @@ usage: cribe-cli <audio-file> --lang ru|uk|en [--engine parakeet|gigaam] [--no-g
                  gpt-6.1-sol, gpt-5.6-terra). Ради замера «хватит ли модели подешевле».
   --gpt-effort X     усилие рассуждения слоя 3: none|minimal|low|medium|high.
                  Codex-бэкенд ниже low не опускается и сам нормализует.
+  --gpt-tier X       режим скорости слоя 3: priority (Fast), ultrafast или none.
+                 Без флага — как в приложении.
 
 Стадии печатаются в stderr, финальный текст — в stdout.
 """
@@ -86,6 +88,8 @@ struct CLI {
         }
 
         log(options.translate ? "слой 3: чистка и перевод…" : "слой 3: чистка…")
+        let cleanupClock = Date()
+        defer { log("слой 3: \(elapsed(since: cleanupClock)) c") }
         do {
             return try await PostProcessor.cleanup(
                 text: text,
@@ -140,11 +144,17 @@ private struct Options {
     let neighbour: Bool
     let gptModel: String?
     let gptEffort: String?
+    /// `nil` — как у приложения; пустая строка — без ускоренного режима.
+    let gptTier: String?
 
     /// Настройки слоя 3 с поправкой на замерные флаги: не указаны — берём как у приложения.
     var gptConfig: GPTConfig {
         let base = translate ? AppSettings.shared.translateGPTConfig : AppSettings.shared.gptConfig
-        return GPTConfig(mode: base.mode, model: gptModel ?? base.model, effort: gptEffort ?? base.effort)
+        var config = GPTConfig(mode: base.mode, model: gptModel ?? base.model, effort: gptEffort ?? base.effort)
+        // Режим скорости — как в приложении, иначе CLI мерил бы чистку медленнее, чем она идёт там.
+        config.serviceTier = base.serviceTier
+        if let gptTier { config.serviceTier = gptTier.isEmpty ? nil : gptTier }
+        return config
     }
 
     init(arguments: [String]) throws {
@@ -157,6 +167,7 @@ private struct Options {
         var neighbour = false
         var gptModel: String?
         var gptEffort: String?
+        var gptTier: String?
 
         var rest = arguments.dropFirst().makeIterator()
         while let argument = rest.next() {
@@ -185,6 +196,11 @@ private struct Options {
                     throw CLIError("--gpt-effort требует none|minimal|low|medium|high\n\n\(usage)")
                 }
                 gptEffort = value
+            case "--gpt-tier":
+                guard let value = rest.next() else {
+                    throw CLIError("--gpt-tier требует priority|ultrafast|none\n\n\(usage)")
+                }
+                gptTier = value == "none" ? "" : value
             case "-h", "--help": throw CLIError(usage)
             default:
                 guard !argument.hasPrefix("-"), path == nil else {
@@ -206,6 +222,7 @@ private struct Options {
         self.neighbour = neighbour
         self.gptModel = gptModel
         self.gptEffort = gptEffort
+        self.gptTier = gptTier
     }
 }
 

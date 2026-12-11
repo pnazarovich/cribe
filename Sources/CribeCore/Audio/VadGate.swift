@@ -37,18 +37,50 @@ public actor VadGate: SpeechGating {
         vad = try await VadManager(config: VadConfig())
     }
 
-    /// Обрезает тишину по краям записи. `nil`, если речи нет или её меньше 0.5 c.
+    /// Запас по краям короткой речи — 0,3 с с каждой стороны.
+    private static let shortSpeechPadding = VadManager.sampleRate * 3 / 10
+
+    /// Обрезает тишину по краям записи. `nil`, если речи нет (или вся запись короче 0.5 c).
     public func trimmed(_ samples: [Float]) async throws -> [Float]? {
         guard samples.count >= Self.minSpeechSamples else { return nil }
         let segments = try await vad.segmentSpeech(samples, config: .default)
-        guard let first = segments.first, let last = segments.last else { return nil }
-
         let rate = VadManager.sampleRate
-        let start = max(0, min(first.startSample(sampleRate: rate), samples.count))
-        let end = max(start, min(last.endSample(sampleRate: rate), samples.count))
-        let speech = Array(samples[start..<end])
-        guard speech.count >= Self.minSpeechSamples else { return nil }
-        return speech
+        let range = Self.speechRange(
+            count: samples.count,
+            segments: segments.map { segment in
+                let start = segment.startSample(sampleRate: rate)
+                return start..<max(start, segment.endSample(sampleRate: rate))
+            },
+            minimum: Self.minSpeechSamples,
+            padding: Self.shortSpeechPadding
+        )
+        return range.map { Array(samples[$0]) }
+    }
+
+    /// Какой кусок записи отдавать распознаванию. Чистая функция — ради тестов.
+    ///
+    /// Сегментов нет — речи нет, это настоящая тишина: `nil`. Речь есть, и отрезок от начала
+    /// первого сегмента до конца последнего не короче `minimum` — он и идёт, как раньше.
+    ///
+    /// Короткий отрезок раньше тоже давал `nil`, и односложное «Да» или «Ок» кончалось
+    /// «речь не обнаружена». Silero режет запись кадрами по 256 мс, и слово, попавшее в
+    /// один кадр, выходит 0,256 + 2×0,1 = 0,456 с — меньше порога. Порог остался со времён
+    /// Whisper (защита от галлюцинаций на обрывках), а у Parakeet такой беды нет. Поэтому
+    /// короткая речь не выбрасывается, а получает запас по краям (заодно не срезаются мягкие
+    /// концы слова); если и с запасом мало — идёт вся запись целиком.
+    static func speechRange(
+        count: Int,
+        segments: [Range<Int>],
+        minimum: Int,
+        padding: Int
+    ) -> Range<Int>? {
+        guard count > 0, let first = segments.first, let last = segments.last else { return nil }
+        let start = max(0, min(first.lowerBound, count))
+        let end = max(start, min(last.upperBound, count))
+        if end - start >= minimum { return start..<end }
+        let padded = max(0, start - padding)..<min(count, end + padding)
+        if padded.count >= minimum { return padded }
+        return 0..<count
     }
 
     /// Сбрасывает состояние стрима перед новой записью.

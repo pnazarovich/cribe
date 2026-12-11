@@ -181,6 +181,47 @@ final class EditWatcherTests: XCTestCase {
         XCTAssertEqual(got?.final, "поправим heroblock сегодня", "итог — последнее непустое поле")
     }
 
+    /// Две диктовки подряд. Такт прошлого наблюдения уже стоит в очереди и просыпается
+    /// поверх нового: раньше он вёл новое поле своими часами и закрывал его по своему окну,
+    /// так что правка второго текста терялась. Теперь прошлый такт молча уходит.
+    ///
+    /// Тайминги (такт 1 с, окно 2,5 с): первое наблюдение встаёт на 0,5 с, его такты — на
+    /// 1,5 и 2,5 с. Второе начинается на 1,7 с и встаёт на 2,2 с; такт первого на 2,5 с
+    /// без проверки поколения закрыл бы его (1+1 > 2,5 по чужим часам). Правка — на 2,8 с.
+    func testOlderWatchDoesNotCutTheNewOneShort() {
+        let field = NSObject()
+        let text = LockedText(value: "первый текст")
+        let watcher = EditWatcher(
+            access: FieldAccess(focused: { field }, text: { _ in text.value }),
+            pollInterval: 1.0,
+            pollWindow: 2.5
+        )
+
+        let noticed = expectation(description: "правка второго текста замечена")
+        let got = LockedObservations()
+        watcher.watch(inserted: "первый текст", recognized: "первый текст") { got.append($0) }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.7) {
+            text.value = "поправим хероблок сегодня"
+            watcher.watch(inserted: "поправим хероблок сегодня", recognized: "поправим хероблок сегодня") { observation in
+                got.append(observation)
+                noticed.fulfill()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+            text.value = "поправим heroblock сегодня"
+        }
+
+        wait(for: [noticed], timeout: 6)
+        let observations = got.values
+        XCTAssertEqual(observations.count, 1, "первый текст не правили — о нём рассказывать нечего")
+        XCTAssertEqual(observations.first?.baseline, "поправим хероблок сегодня")
+        XCTAssertEqual(
+            observations.first?.corrections.map(\.correction),
+            [Correction(heard: "хероблок", meant: "heroblock")]
+        )
+    }
+
     /// Поле не тронули — обработчик не зовётся вовсе. Это самый частый исход, и он обязан
     /// быть тихим: ни правок, ни лишней работы.
     func testUntouchedFieldReportsNothing() {
@@ -209,4 +250,13 @@ private final class LockedText: @unchecked Sendable {
         get { lock.withLock { storage } }
         set { lock.withLock { storage = newValue } }
     }
+}
+
+/// Наблюдения приходят с очереди наблюдателя — копим их под замком.
+private final class LockedObservations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [FieldObservation] = []
+
+    func append(_ observation: FieldObservation) { lock.withLock { storage.append(observation) } }
+    var values: [FieldObservation] { lock.withLock { storage } }
 }

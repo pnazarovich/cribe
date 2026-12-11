@@ -71,9 +71,10 @@ final class RetranscribeTests: XCTestCase {
         let controller = makeController(engine: spy)
         let item = try saveRecording(seconds: 3, language: .ru)
 
-        let text = try await controller.retranscribe(item: item)
+        let result = try await controller.retranscribe(item: item)
 
-        XCTAssertEqual(text, "разобрано заново")
+        XCTAssertEqual(result.text, "разобрано заново")
+        XCTAssertNil(result.note, "чистка выключена — оговорок нет")
         XCTAssertEqual(spy.prompt, "", "подсказки у распознавания нет по устройству")
         XCTAssertEqual(spy.language, .ru, "язык берётся из записи, а не из настроек")
         // Ворота речи не звали: буфер дошёл до движка целиком.

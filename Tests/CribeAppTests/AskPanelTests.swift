@@ -57,6 +57,36 @@ final class AskPanelTests: XCTestCase {
         XCTAssertEqual(panel.waiting, 2)
     }
 
+    /// Две неудачные чистки подряд: одинаковый вопрос раньше склеивал их, и вторая молча
+    /// пропадала. Теперь новая заменяет висящую — и ответ уходит ей.
+    func testNewerRetryOfferReplacesTheOneOnScreen() {
+        let panel = AskPanel()
+        var answered: [String] = []
+        panel.ask(.retryCleanup, replacing: AskPrompt.retrySlot) { answered.append("первая:\($0)") }
+        panel.ask(.retryCleanup, replacing: AskPrompt.retrySlot) { answered.append("вторая:\($0)") }
+
+        XCTAssertEqual(panel.waiting, 1, "предложение одно — последнее")
+        panel.answer(true)
+        XCTAssertEqual(answered, ["вторая:true"])
+    }
+
+    /// Та же замена, когда предложение ещё ждёт в очереди за вопросом о словаре.
+    func testNewerRetryOfferReplacesTheQueuedOne() {
+        let panel = AskPanel()
+        var answered: [String] = []
+        panel.ask(first) { _ in }
+        panel.ask(.retryCleanup, replacing: AskPrompt.retrySlot) { answered.append("первая:\($0)") }
+        panel.ask(.retry(translating: true), replacing: AskPrompt.retrySlot) { answered.append("вторая:\($0)") }
+
+        XCTAssertEqual(panel.waiting, 2, "вопрос о словаре и одно предложение повтора")
+    }
+
+    /// На переводе потерян сам перевод — вопрос говорит об этом, а не про «AI-чистку».
+    func testTranslationRetryNamesTheTranslation() {
+        XCTAssertTrue(AskPrompt.retry(translating: true).question.contains("Перевод"))
+        XCTAssertEqual(AskPrompt.retry(translating: false), .retryCleanup)
+    }
+
     /// Причёсывание слова не трогало: человек видел и правил то же самое, что услышалось.
     func testQuestionNamesTheWordAsItWasOnScreen() {
         XCTAssertEqual(AskLayout.question(first), "Вы исправили «клайв» на «Cribe». В словарь?")

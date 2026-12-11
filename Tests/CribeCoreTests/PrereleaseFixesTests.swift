@@ -91,8 +91,8 @@ final class FastCleanupTests: XCTestCase {
         let defaults = UserDefaults(suiteName: "FastCleanupTests-\(UUID().uuidString)")!
         let settings = AppSettings(defaults: defaults)
         settings.gptMode = .codex
-        XCTAssertEqual(settings.gptConfig.serviceTier, "priority")
-        XCTAssertEqual(settings.translateGPTConfig.serviceTier, "priority")
+        XCTAssertEqual(settings.gptConfig.serviceTier, "ultrafast")
+        XCTAssertEqual(settings.translateGPTConfig.serviceTier, "ultrafast")
     }
 
     /// С API-ключом — нет: там Fast вдвое дороже деньгами, а платить чужим ключом без спроса

@@ -51,13 +51,73 @@ public struct CleanupRetry: Sendable, Equatable {
     public let delivered: String
     public let language: Language
     public let translating: Bool
+    /// Строка истории ЭТОЙ диктовки: успешный повтор переписывает её. Едет вместе с повтором,
+    /// а не лежит общей переменной в контроллере: та переписывалась каждой следующей неудачей,
+    /// и повтор первой диктовки затирал строку второй.
+    public let historyID: UUID?
 
-    public init(text: String, delivered: String, language: Language, translating: Bool) {
+    public init(text: String, delivered: String, language: Language, translating: Bool, historyID: UUID? = nil) {
         self.text = text
         self.delivered = delivered
         self.language = language
         self.translating = translating
+        self.historyID = historyID
     }
+}
+
+/// Слой 3 так, как его видит контроллер: чистка (или перевод) и прогрев соединения.
+///
+/// Отдельной поверхностью ровно ради тестов: настоящий слой ходит в сеть и читает токены
+/// из связки ключей, а прогону конвейера нельзя ни того, ни другого.
+public struct GPTLayer: Sendable {
+    public var cleanup: @Sendable (
+        _ text: String,
+        _ entries: [DictionaryEntry],
+        _ language: Language,
+        _ config: GPTConfig,
+        _ translateTo: TranslationTarget?,
+        _ mixesUkrainian: Bool
+    ) async throws -> String
+    public var prewarm: @Sendable (GPTConfig) async -> Void
+
+    public init(
+        cleanup: @escaping @Sendable (
+            _ text: String,
+            _ entries: [DictionaryEntry],
+            _ language: Language,
+            _ config: GPTConfig,
+            _ translateTo: TranslationTarget?,
+            _ mixesUkrainian: Bool
+        ) async throws -> String,
+        prewarm: @escaping @Sendable (GPTConfig) async -> Void
+    ) {
+        self.cleanup = cleanup
+        self.prewarm = prewarm
+    }
+
+    public static let live = GPTLayer(
+        cleanup: { text, entries, language, config, translateTo, mixesUkrainian in
+            try await PostProcessor.cleanup(
+                text: text,
+                entries: entries,
+                language: language,
+                config: config,
+                translateTo: translateTo,
+                mixesUkrainian: mixesUkrainian
+            )
+        },
+        prewarm: { config in await GPTClient(config: config).prewarm() }
+    )
+}
+
+/// Повторное распознавание из истории: что теперь в строке и что пошло не так.
+public struct Retranscription: Sendable, Equatable {
+    /// Текст строки истории после повтора (у переводной строки — перевод).
+    public let text: String
+    /// Оригинал переводной строки; nil — строка не переводная.
+    public let original: String?
+    /// Оговорка: чистка или перевод не удались, и результат хуже обычного. nil — всё прошло.
+    public let note: String?
 }
 
 /// Чем кончился повтор чистки.
@@ -240,6 +300,8 @@ private final class DictationSession {
     /// Записанное оказалось цифровой тишиной. Снимок, а не опрос захвата: пока диктовка
     /// стоит в очереди, микрофон успевает записать следующую и ответил бы уже про неё.
     var capturedSilence = false
+    /// Момент стопа: от него считается журнальная строка «стоп → вставка» (см. `DictationTimings`).
+    var stoppedAt: ContinuousClock.Instant?
 
     init(languages: Set<Language>, translating: Bool?) {
         self.languages = languages
@@ -335,9 +397,12 @@ public final class DictationController: ObservableObject {
     /// Не назначен — ничего не предлагаем (так живёт CLI): текст слоя 2 и так на месте.
     public var onCleanupFailed: ((CleanupRetry) -> Void)?
 
-    /// Строка истории той диктовки, чистку которой предложено повторить: успешный повтор
-    /// переписывает и её, иначе история осталась бы с нечищеным текстом навсегда.
-    private var retryHistoryID: UUID?
+    /// Строка истории последней доставленной диктовки. Повтор чистки заменяет текст в поле
+    /// только у неё: после неё в то же поле могла уехать следующая, и Cmd-A стёр бы и её.
+    private var lastDeliveredHistoryID: UUID?
+    /// Цепочка действий с общим буфером обмена и синтетическими клавишами: вставки очереди
+    /// и замена повтором чистки не имеют права перемешаться (см. `onPasteboard`).
+    private var pasteboardChain: Task<Void, Never>?
 
     private let gate: EngineGate
     private let dictionary: UserDictionary
@@ -348,10 +413,14 @@ public final class DictationController: ObservableObject {
     private let watcher: EditWatcher
     private let recorder: AudioCapturing
     private let delivery: TextDelivery
+    private let gpt: GPTLayer
     private let makeVad: @Sendable () async throws -> SpeechGating
     private let logger = Logger(subsystem: "online.nazarovych.cribe", category: "Dictation")
 
     private var vad: SpeechGating?
+    /// Идущий подъём VAD. Один на всех: прогрев при запуске и первая диктовка иначе подняли
+    /// бы два гейта, и стрим автостопа жил бы в одном, а обрезка — в другом.
+    private var vadLoading: Task<SpeechGating, Error>?
 
     /// Диктовка, которая пишется прямо сейчас. `nil` — микрофон свободен.
     private var recording: DictationSession?
@@ -371,15 +440,11 @@ public final class DictationController: ObservableObject {
     /// Язык, на котором распознана `lastOriginal`: перевод из меню должен идти с него,
     /// а не с языка, который к тому моменту стоит в настройках.
     private var lastOriginalLanguage: Language = .ru
-    /// Старт асинхронный, а состояние меняется только в его конце — флаг закрывает
-    /// окно, в котором второй хоткей запустил бы вторую запись.
-    private var isStarting = false
-    /// Второй хоткей на `.preparingModel` отменяет сессию. Саму загрузку прервать нельзя
-    /// (WhisperKit её не отменяет) — она спокойно дойдёт до кэша, но запись не начнётся.
-    private var pendingCancel = false
-    /// Отмену на загрузке запросил Esc, а не второй хоткей: он обязан мигнуть «Отменено».
-    /// Второй хоткей гасит сессию молча — он же её и завёл, спрашивать там нечего.
-    private var pendingCancelFlashes = false
+    /// Сессия, старт которой ещё идёт. Старт асинхронный, а состояние меняется только в его
+    /// конце — это закрывает окно, в котором второй хоткей запустил бы вторую запись.
+    /// Сессия, а не флаг: отменённая на загрузке модели сессия отпускает старт сразу, и её
+    /// доживающая в фоне загрузка не имеет права снять «старт идёт» у следующей.
+    private var starting: DictationSession?
 
     private var chunks: AsyncStream<[Float]>.Continuation?
     private var vadTask: Task<Void, Never>?
@@ -413,12 +478,17 @@ public final class DictationController: ObservableObject {
         makeVad: @escaping @Sendable () async throws -> SpeechGating = { try await VadGate() },
         // Записи диктовок. Тесты подставляют сюда временную папку: класть настоящий голос
         // пользователя рядом с прогоном — не то, что тесты вправе делать.
-        recordings: RecordingStore = .shared
+        recordings: RecordingStore = .shared,
+        // Слой 3. Тесты подставляют заглушку: прогон не ходит в сеть и не читает токены.
+        gpt: GPTLayer = .live,
+        // История. Тесты подставляют свою, чтобы проверять строки, не трогая общую.
+        history: HistoryStore = .shared
     ) {
         self.gate = EngineGate(engine)
         self.dictionary = dictionary
         self.settings = settings
-        self.history = .shared
+        self.history = history
+        self.gpt = gpt
         self.recordings = recordings
         self.learner = .shared
         self.watcher = .shared
@@ -458,7 +528,7 @@ public final class DictationController: ObservableObject {
             stopAndProcess()
         case .preparingModel:
             // Первая загрузка модели идёт минутами — хоткей отменяет сессию, а не ждёт впустую.
-            pendingCancel = true
+            cancelPreparing(flashes: false)
         case nil:
             begin(translating: translating)
         default:
@@ -484,8 +554,7 @@ public final class DictationController: ObservableObject {
             // Тот же путь, что у второго хоткея: саму загрузку прервать нечем, но записи
             // после неё не будет. Разница одна — Esc мигает отменой на любом шаге, иначе
             // непонятно, дошло нажатие или нет.
-            pendingCancel = true
-            pendingCancelFlashes = true
+            cancelPreparing(flashes: true)
         default:
             break  // записи нет — отменять нечего
         }
@@ -528,19 +597,13 @@ public final class DictationController: ObservableObject {
 
         processingState = .cleaning
         publish()
-        return try await PostProcessor.cleanup(
-            text: text,
-            entries: entries,
-            language: language,
-            config: settings.gptConfig,
-            mixesUkrainian: settings.mixesUkrainian
-        )
+        return try await gpt.cleanup(text, entries, language, settings.gptConfig, nil, settings.mixesUkrainian)
     }
 
     // MARK: - Запись
 
     private func begin(translating: Bool?) {
-        guard !isStarting else { return }  // старт уже идёт — второй хоткей игнорируем
+        guard starting == nil else { return }  // старт уже идёт — второй хоткей игнорируем
         // Потолок очереди. Отказ обязан быть слышен: молча не начать запись — худшее, что
         // диктовка может сделать, потому что человек говорит в никуда и узнаёт об этом
         // только через минуту. Отсюда записка рядом с панелью — и ни звука старта.
@@ -549,7 +612,6 @@ public final class DictationController: ObservableObject {
             onNotice?(.queueFull(limit: Self.maxPending))
             return
         }
-        isStarting = true
         // Чайм старта — здесь, а не перед самой записью, и это его смысл: он отвечает
         // «нажатие принято», а не «микрофон уже слышит». Ухо к задержке чувствительнее
         // глаза: путь от хоткея до живого микрофона занимает 19–70 мс (замерено), и капсула
@@ -560,9 +622,6 @@ public final class DictationController: ObservableObject {
         // и тогда чайм прозвучит раньше, чем начнётся запись. Капсула в этот момент прямо
         // говорит «Готовлю модель…», так что обмана не выходит.
         if settings.soundsEnabled { SoundPlayer.shared.playStart() }
-        // Отмена прошлой записи новую не трогает — все её флаги снимаем на старте.
-        pendingCancel = false
-        pendingCancelFlashes = false
 
         idleTask?.cancel()
         idleTask = nil
@@ -579,24 +638,31 @@ public final class DictationController: ObservableObject {
 
         let session = DictationSession(languages: settings.languages, translating: translating)
         recording = session
+        starting = session
         publish()
         Task {
-            defer { isStarting = false }
+            defer { if starting === session { starting = nil } }
             do {
                 try await gate.prepare(language: session.recognitionLanguage) { [weak self] modelState in
-                    Task { @MainActor in self?.apply(modelState) }
+                    Task { @MainActor in
+                        // Загрузка отменённой сессии доживает в фоне, но показывать её уже
+                        // некому: иначе пилюля снова сказала бы «Готовлю модель…» после «Отменено».
+                        guard let self, self.recording === session else { return }
+                        self.apply(modelState)
+                    }
                 }
-                // Пока грузилась модель, хоткей нажали второй раз — сессия отменена.
-                if pendingCancel {
-                    cancelSession()
-                    return
-                }
+                // Пока грузилась модель, сессию отменили (Esc или второй хоткей) — отмена уже
+                // показана, а запись не начинается. Проверяем саму сессию, а не общий флаг:
+                // новая сессия, начатая после отмены, этим не задета.
+                guard isCurrent(session) else { return }
                 // Выбор устройства дёшев: это запись UID, само устройство резолвится на старте
                 // сессии. Микрофон здесь ещё не поднимаем — это делает `startCapture()` прямо
                 // перед записью, иначе индикатор загорится на секунды раньше первого звука.
                 recorder.setInputDevice(uid: settings.inputDeviceUID)
                 try await startCapture(session)
             } catch {
+                // Сбой отменённой сессии никому не нужен: о ней уже сказано «Отменено».
+                guard isCurrent(session) else { return }
                 recording = nil
                 recordingState = nil
                 publish()
@@ -605,13 +671,19 @@ public final class DictationController: ObservableObject {
         }
     }
 
+    /// Сессия всё ещё та, что пишется, и её не отменили.
+    private func isCurrent(_ session: DictationSession) -> Bool {
+        recording === session && !session.cancelled
+    }
+
     /// Пока идёт запись, соединение до GPT успевает установиться — POST чистки уходит
     /// в уже прогретый канал. Строго побочный эффект: результат не ждём, ошибки не смотрим,
     /// на состояние конвейера прогрев не влияет никак.
     private func prewarmGPT() {
         guard settings.gptEnabled else { return }
         let config = settings.gptConfig
-        Task.detached(priority: .utility) { await GPTClient(config: config).prewarm() }
+        let gpt = self.gpt
+        Task.detached(priority: .utility) { await gpt.prewarm(config) }
     }
 
     private func startCapture(_ session: DictationSession) async throws {
@@ -631,11 +703,13 @@ public final class DictationController: ObservableObject {
         // Первый за запуск подъём VAD (CoreML/ANE) занимает секунды и снова показывает
         // `.preparingModel` — уже после того, как `begin()` проверил отмену. Хоткей,
         // нажатый в это окно, терять нельзя: иначе запись стартует вопреки отмене.
-        if pendingCancel {
-            cancelSession()
-            return
-        }
+        guard isCurrent(session) else { return }
         await vad.resetStream()
+        // Сброс — переход к актору VAD и обратно, а состояние всё ещё `.preparingModel`:
+        // Esc в это окно снимает сессию. Без второй проверки ниже встала бы `.recording`
+        // для сессии, которой уже нет, — пилюля «пишет», Esc глотается, а стоп и отмена
+        // молча выходят на `recording == nil`. После каждого await — проверка заново.
+        guard isCurrent(session) else { return }
 
         let stream = AsyncStream<[Float]> { continuation in chunks = continuation }
         recorder.onLevel = { [weak self] value in
@@ -865,6 +939,7 @@ public final class DictationController: ObservableObject {
     /// же движением освобождается для следующей. Ровно в этом наложение и состоит.
     private func stopAndProcess() {
         guard let session = recording else { return }
+        session.stoppedAt = .now
         chunks?.finish()
         chunks = nil
         vadTask?.cancel()
@@ -968,6 +1043,21 @@ public final class DictationController: ObservableObject {
         let leveled = AudioNormalizer.normalized(samples)
         processingState = .transcribing
         publish()
+        // Отсчёт — от стопа: ожидание в очереди за предыдущей диктовкой человек тоже ждёт.
+        var timings = DictationTimings(start: session.stoppedAt ?? .now)
+        timings.lap("очередь")
+        var speechSeconds: Double?
+        // Одна строка на диктовку, при любом исходе: без неё медленную диктовку не разобрать
+        // на «распознавание», «ожидание за предпросмотром», AX или сеть.
+        var outcome = "ошибка"
+        defer {
+            let line = timings.summary(
+                audioSeconds: Double(samples.count) / AudioCaptureFormat.sampleRate,
+                speechSeconds: speechSeconds,
+                outcome: outcome
+            )
+            logger.notice("\(line, privacy: .public)")
+        }
         do {
             let entries = dictionary.entries
             // Решение о переводе принято на стопе — здесь его только исполняем.
@@ -977,16 +1067,22 @@ public final class DictationController: ObservableObject {
             // запись четыре секунды, а Parakeet ту же — за десятые доли.
             let vad = try await ensureVad()
             guard let speech = try await vad.trimmed(leveled) else {
+                timings.lap("VAD")
                 throw DictationError.noSpeech
             }
+            timings.lap("VAD")
+            speechSeconds = Double(speech.count) / AudioCaptureFormat.sampleRate
             let raw = try await gate.transcribe(
                 speech, language: session.recognitionLanguage, prompt: session.prompt
             )
+            // Сюда входит и ожидание за идущим проходом бегущей строки: модель одна.
+            timings.lap("распознавание")
             // Язык диктовки — по тому, что услышано. Отмечен один — он и есть; отмечено
             // несколько — решают буквы самого текста. Дальше от этого языка зависят правила
             // чистки, словарь, запись в истории и то, есть ли что переводить.
             let language = Language.resolve(raw, among: session.languages)
             var text = ReplacementEngine.apply(raw, entries: entries)
+            timings.lap("словарь")
             var degradations: [String] = []
             var translation: String?
             var cleanupFailed = false
@@ -1000,13 +1096,13 @@ public final class DictationController: ObservableObject {
                     // Английский к этому моменту уже есть — от GPT нужна только чистка.
                     // Модель всё равно берём переводческую: вызов принадлежит переводу,
                     // и правила у него свои.
-                    let processed = try await PostProcessor.cleanup(
-                        text: text,
-                        entries: entries,
-                        language: language,
-                        config: wantsTranslation ? settings.translateGPTConfig : settings.gptConfig,
-                        translateTo: wantsTranslation ? settings.translationTarget : nil,
-                        mixesUkrainian: settings.mixesUkrainian
+                    let processed = try await gpt.cleanup(
+                        text,
+                        entries,
+                        language,
+                        wantsTranslation ? settings.translateGPTConfig : settings.gptConfig,
+                        wantsTranslation ? settings.translationTarget : nil,
+                        settings.mixesUkrainian
                     )
                     if wantsTranslation {
                         translation = processed
@@ -1030,6 +1126,7 @@ public final class DictationController: ObservableObject {
                     // до неё неизвестно, попал ли текст в поле вообще.
                     cleanupFailed = true
                 }
+                timings.lap(wantsTranslation ? "перевод" : "чистка")
             } else if wantsTranslation {
                 // Переводить больше нечем. Раньше запасным путём была сама модель
                 // распознавания: Whisper умела отдавать английский задачей декодера.
@@ -1056,11 +1153,18 @@ public final class DictationController: ObservableObject {
             // Поле ввода ищется ровно здесь — то есть то, в котором фокус на момент
             // готовности текста, а не на момент, когда его наговорили. При наложении это
             // и есть нужное поведение: человек мог за это время перейти в другое окно.
-            let destination = await deliver(output)
+            let destination = await deliver(output, timings: &timings)
             let saved = await backup.value
+            // У переводной диктовки в строку уходит перевод, а сказанное — рядом, оригиналом:
+            // иначе через день не видно, что человек на самом деле сказал, и сверить не с чем.
             let historyID = history.add(
-                output, language: language, audio: saved?.name, seconds: saved?.seconds
+                output,
+                language: language,
+                audio: saved?.name,
+                seconds: saved?.seconds,
+                original: translation == nil ? nil : text
             )
+            lastDeliveredHistoryID = historyID
             // Словарь учится на правках человека, а не на догадках по виду слова. Если текст
             // действительно уехал в поле, берём это поле под наблюдение: что человек в нём
             // поправит, то и есть настоящая ошибка распознавания. В карточке и в буфере
@@ -1079,13 +1183,13 @@ public final class DictationController: ObservableObject {
             // Повтор предлагаем только тогда, когда есть что чинить И куда положить
             // результат: в карточке и в буфере обмена заменять нечего.
             if cleanupFailed, case .pasteboard(.pasted) = destination {
-                retryHistoryID = historyID
                 onCleanupFailed?(
                     CleanupRetry(
                         text: text,
                         delivered: output,
                         language: language,
-                        translating: wantsTranslation
+                        translating: wantsTranslation,
+                        historyID: historyID
                     )
                 )
             }
@@ -1106,6 +1210,12 @@ public final class DictationController: ObservableObject {
             if case .card = destination, !degradations.isEmpty {
                 degradations.append("текст в карточке")
             }
+            switch destination {
+            case .card: outcome = "карточка"
+            case .pasteboard(.pasted): outcome = "вставлено"
+            case .pasteboard(.clipboardOnly): outcome = "буфер обмена"
+            }
+            if !degradations.isEmpty { outcome += " с оговоркой" }
             if !degradations.isEmpty {
                 return (.degraded(degradations.joined(separator: "; ")), Self.degradedLinger)
             }
@@ -1168,13 +1278,14 @@ public final class DictationController: ObservableObject {
             return
         }
         do {
-            let translated = try await PostProcessor.cleanup(
-                text: original,
-                entries: dictionary.entries,
+            let translated = try await gpt.cleanup(
+                original,
+                dictionary.entries,
                 // Именно язык `lastOriginal`: с прошлой диктовки язык могли переключить.
-                language: lastOriginalLanguage,
-                config: settings.translateGPTConfig,
-                translateTo: settings.translationTarget
+                lastOriginalLanguage,
+                settings.translateGPTConfig,
+                settings.translationTarget,
+                false
             )
             // Пока переводили, могла закончиться новая диктовка — её кэш чужим переводом
             // не портим, но пользователю отдаём то, что он запросил.
@@ -1212,25 +1323,36 @@ public final class DictationController: ObservableObject {
     /// вообще есть (в CLI её нет), детектор уверенно говорит, что поля ввода нет, и сама
     /// стопка карточку приняла. Любое сомнение (`.unknown`) — это прежний Cmd-V: терять
     /// текст в карточке там, где его ждали в документе, нельзя.
-    private func deliver(_ text: String) async -> Destination {
-        guard settings.cardsWhenNoField, let onCardText else { return .pasteboard(await insert(text)) }
+    private func deliver(_ text: String, timings: inout DictationTimings) async -> Destination {
+        guard settings.cardsWhenNoField, let onCardText else {
+            let outcome = await insert(text)
+            timings.lap("вставка")
+            return .pasteboard(outcome)
+        }
 
         let verdict = await focusVerdict()
+        timings.lap("фокус")
         guard verdict.state == .notEditable else {
             logRouting(verdict, path: "вставка")
-            return .pasteboard(await insert(text))
+            let outcome = await insert(text)
+            timings.lap("вставка")
+            return .pasteboard(outcome)
         }
 
         // Контракт буфера обмена прежний: текст остаётся в пастборде в любом случае —
         // карточку можно и не трогать, а просто нажать Cmd-V самому.
-        delivery.copy(text)
+        let delivery = self.delivery
+        await onPasteboard { delivery.copy(text) }
         // Стопка может отказать (не нашла экрана) — тогда текст обязан уехать обычным путём,
         // иначе он молча пропадёт: состояние скажет «в карточку», а карточки не будет.
         guard onCardText(text) else {
             logRouting(verdict, path: "вставка (стопка отказала)")
-            return .pasteboard(await insert(text))
+            let outcome = await insert(text)
+            timings.lap("вставка")
+            return .pasteboard(outcome)
         }
         logRouting(verdict, path: "карточка")
+        timings.lap("карточка")
         return .card
     }
 
@@ -1384,39 +1506,94 @@ public final class DictationController: ObservableObject {
         let entries = dictionary.entries
         let cleaned: String
         do {
-            cleaned = try await PostProcessor.cleanup(
-                text: retry.text,
-                entries: entries,
-                language: retry.language,
-                config: retry.translating ? settings.translateGPTConfig : settings.gptConfig,
-                translateTo: retry.translating ? settings.translationTarget : nil,
-                mixesUkrainian: settings.mixesUkrainian
+            cleaned = try await gpt.cleanup(
+                retry.text,
+                entries,
+                retry.language,
+                retry.translating ? settings.translateGPTConfig : settings.gptConfig,
+                retry.translating ? settings.translationTarget : nil,
+                settings.mixesUkrainian
             )
         } catch {
             logger.error("Повтор чистки не удался: \(error.localizedDescription, privacy: .public)")
             return .failed(error.localizedDescription)
         }
 
-        lastOriginal = retry.translating ? lastOriginal : cleaned
-        if retry.translating { lastTranslation = cleaned }
-        if let retryHistoryID {
-            history.replace(id: retryHistoryID, text: cleaned)
-            self.retryHistoryID = nil
+        // «Последняя диктовка» могла смениться, пока висел вопрос: тогда она уже чужая,
+        // и меню «Скопировать» обязано отдавать её, а не этот повтор.
+        if lastOriginal == retry.text {
+            if retry.translating {
+                lastTranslation = cleaned
+            } else {
+                lastOriginal = cleaned
+            }
+        }
+        // Строка истории — своя, приехавшая с повтором. Перевод не удался — значит, строка
+        // легла без оригинала, с одним сказанным (см. `process`). Удачный повтор кладёт
+        // перевод вместе с оригиналом: иначе строка стала бы английской без исходника, и
+        // «Распознать заново» приняла бы её за обычную и переписала бы по-русски.
+        if let id = retry.historyID {
+            if retry.translating {
+                history.replace(id: id, text: cleaned, original: retry.text)
+            } else {
+                history.replace(id: id, text: cleaned)
+            }
         }
 
-        // Опрос AX и синтетические клавиши блокируют поток — главный на это не занимаем.
+        // Заменять текст в поле можно, только если после этой диктовки туда ничего не уезжало
+        // и не уедет прямо сейчас. Иначе AX мог ещё не увидеть свежую вставку, проверка поля
+        // прошла бы на старом тексте, и Cmd-A стёр бы новую диктовку. Тогда — только в буфер.
+        let fieldMayBeOurs = pending.isEmpty && retry.historyID != nil && retry.historyID == lastDeliveredHistoryID
         let delivery = self.delivery
-        let outcome = await Task.detached(priority: .userInitiated) {
-            retry.deliver(cleaned, using: delivery)
-        }.value
+        let outcome = await onPasteboard { () -> CleanupRetryOutcome in
+            guard fieldMayBeOurs else {
+                delivery.copy(cleaned)
+                return .copied
+            }
+            return retry.deliver(cleaned, using: delivery)
+        }
         logger.notice("Повтор чистки: \(String(describing: outcome), privacy: .public)")
         return outcome
     }
 
     /// `TextInserter.insert` синхронно спит 20 мс — уводим с главного потока.
+    ///
+    /// Перед вставкой смотрим символ перед курсором: в поле уже есть текст — ставим пробел
+    /// впереди (см. `InsertionSpacing`). Смотрим внутри той же цепочки, что и вставку:
+    /// Cmd-V предыдущей диктовки из очереди к этому моменту уже отправлен (а между ними
+    /// распознавание и чистка — приложение успевает его применить). Пробел живёт только
+    /// в поле: история, «скопировать последнее» и наблюдение за правками видят текст без него.
     private func insert(_ text: String) async -> InsertOutcome {
         let delivery = self.delivery
-        return await Task.detached(priority: .userInitiated) { delivery.insert(text) }.value
+        let logger = self.logger
+        return await onPasteboard {
+            let context = delivery.caretContext()
+            let spaced = InsertionSpacing.prefixed(text, context: context)
+            logger.notice(
+                "Вставка: курсор \(context.logName, privacy: .public), пробел впереди \(spaced == text ? "нет" : "да", privacy: .public)"
+            )
+            let outcome = delivery.insert(spaced)
+            // Вставки не случилось — текст ждёт в буфере ручного Cmd-V, и пробел там лишний:
+            // куда его вставят, мы уже не знаем.
+            if case .clipboardOnly = outcome, spaced != text { delivery.copy(text) }
+            return outcome
+        }
+    }
+
+    /// Всё, что трогает общий буфер обмена и шлёт синтетические клавиши, — строго по одному.
+    ///
+    /// Вставка очереди и замена повтором чистки идут из разных задач. Без цепочки они
+    /// перемешивались бы: повтор кладёт свой текст в буфер между «положить» и Cmd-V вставки —
+    /// и в поле уезжает чужое. Работа идёт вне главного потока: опрос AX и клавиши его держат.
+    /// Регистрация синхронна: между чтением и записью `pasteboardChain` нет ни одного await.
+    private func onPasteboard<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        let previous = pasteboardChain
+        let task = Task.detached(priority: .userInitiated) { () -> T in
+            _ = await previous?.value
+            return work()
+        }
+        pasteboardChain = Task { _ = await task.value }
+        return await task.value
     }
 
     /// Опрос AX ходит в чужой процесс и блокирует поток — главный на это не занимаем.
@@ -1505,12 +1682,43 @@ public final class DictationController: ObservableObject {
         showPreparing(.warming(since: Date()))
     }
 
-    private func ensureVad() async throws -> SpeechGating {
+    /// Поднять VAD заранее — при запуске приложения, рядом с прогревом модели распознавания.
+    ///
+    /// Иначе первая диктовка после запуска ждала его с закрытым микрофоном: запись стартует
+    /// только после VAD (см. `startCapture`), а чайм старта уже прозвучал. Молча: пилюлю
+    /// при запуске не показываем, а сбой не страшен — VAD поднимется на первой диктовке.
+    public func prewarmVad() async {
+        do {
+            _ = try await ensureVad(showsWarming: false)
+        } catch {
+            logger.notice("VAD заранее не поднялся (\(error.localizedDescription, privacy: .public)) — поднимется на первой диктовке")
+        }
+    }
+
+    /// `showsWarming` — показывать ли подъём в пилюле. Прогрев при запуске не показывает:
+    /// диктовки нет, и «Готовлю модель…» на пустом месте только пугало бы.
+    private func ensureVad(showsWarming: Bool = true) async throws -> SpeechGating {
         if let vad { return vad }
-        startWarming()
-        let created = try await makeVad()
-        vad = created
-        return created
+        if showsWarming { startWarming() }
+        // Подъём один на всех: прогрев и первая диктовка ждут один и тот же гейт.
+        let loading: Task<SpeechGating, Error>
+        if let vadLoading {
+            loading = vadLoading
+        } else {
+            let make = makeVad
+            loading = Task { try await make() }
+            vadLoading = loading
+        }
+        do {
+            let created = try await loading.value
+            if vadLoading == loading { vadLoading = nil }
+            if vad == nil { vad = created }
+            return vad ?? created
+        } catch {
+            // Неудачный подъём не залипает: следующая диктовка попробует заново.
+            if vadLoading == loading { vadLoading = nil }
+            throw error
+        }
     }
 
     /// Сбой показываем как есть: черновика больше нет (live-превью убрано вместе с панелью
@@ -1524,15 +1732,20 @@ public final class DictationController: ObservableObject {
         flashResult(.cancelled, linger: Self.cancelledLinger)
     }
 
-    /// Сессию отменили хоткеем на загрузке модели (Whisper или VAD): записи не было,
-    /// поэтому тихо возвращаемся в простой — без сообщения об ошибке.
-    private func cancelSession() {
-        let flashes = pendingCancelFlashes
-        pendingCancel = false
-        pendingCancelFlashes = false
-        recording?.cancelled = true
+    /// Сессию отменили на загрузке модели (Whisper или VAD): записи не было, поэтому без
+    /// сообщения об ошибке. `flashes` — отменил Esc, и он обязан мигнуть «Отменено».
+    ///
+    /// Сразу, а не когда загрузка кончится: компиляция под нейродвижок идёт минутами, и всё
+    /// это время нажатие не меняло на экране ничего, а тап Esc (он живёт, пока сессия жива)
+    /// глотал Esc во всех остальных приложениях. Сама загрузка доживает в фоне и ложится
+    /// в кэш; `begin()` после неё видит, что сессия отменена, и запись не начинает.
+    private func cancelPreparing(flashes: Bool) {
+        guard let session = recording else { return }
+        session.cancelled = true
         recording = nil
         recordingState = nil
+        // Старт отменённой сессии больше ничего не держит: следующий хоткей начинает новую.
+        if starting === session { starting = nil }
         publish()
         // Отмену по Esc показываем так же, как на записи: `cancelled()` сам вернёт
         // в простой и отпустит микрофон через `scheduleIdle`.
@@ -1624,17 +1837,29 @@ public final class DictationController: ObservableObject {
     /// Выбирать модель на повторе больше не из чего — она одна. Смысл повтора от этого
     /// не пропал: в первый раз запись могла обрезаться воротами речи или уехать в ошибку,
     /// а здесь она отдаётся модели целиком, вместе с тишиной.
-    public func retranscribe(item: HistoryItem) async throws -> String {
+    ///
+    /// Дальше — та же чистка, что у обычной диктовки: латиницу английским терминам,
+    /// пунктуацию и регистр возвращает только она, а спасают из истории как раз тот текст,
+    /// который нужен целым. Не прошла чистка — остаётся текст слоя 2, как и в диктовке.
+    /// Строка была переводом — переводим снова, а сказанное ложится оригиналом.
+    public func retranscribe(item: HistoryItem) async throws -> Retranscription {
         guard let audio = item.audio else { throw RecordingStoreError.missing }
         let samples = try recordings.samples(named: audio)
         let language = item.language
 
-        processingState = .transcribing
-        publish()
-        defer {
-            processingState = nil
+        // Пилюля обработки общая с очередью диктовок. Пока в очереди кто-то есть, состояние
+        // принадлежит ей: повтор на секунды GPT перекрыл бы её шаг, а уходя — стёр бы его,
+        // и пилюля погасла бы посреди живой диктовки. Тогда повтор работает молча.
+        var flashed = false
+        if pending.isEmpty {
+            processingState = .transcribing
             publish()
-            scheduleIdle(after: Self.insertedLinger)
+        }
+        defer {
+            if pending.isEmpty { processingState = nil }
+            publish()
+            // Итог уже показан через `flashResult` со своей выдержкой — не перебиваем её.
+            if !flashed { scheduleIdle(after: Self.insertedLinger) }
         }
 
         try await gate.prepare(language: language) { [weak self] modelState in
@@ -1648,17 +1873,73 @@ public final class DictationController: ObservableObject {
             language: language,
             prompt: ""
         )
-        let text = ReplacementEngine.apply(raw, entries: dictionary.entries)
+        let entries = dictionary.entries
+        var text = ReplacementEngine.apply(raw, entries: entries)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DictationError.noSpeech
         }
-        history.replace(id: item.id, text: text)
+        let translates = item.original != nil
+        var translation: String?
+        var note: String?
+        if settings.gptEnabled {
+            if pending.isEmpty {
+                processingState = .cleaning
+                publish()
+            }
+            do {
+                let processed = try await gpt.cleanup(
+                    text,
+                    entries,
+                    language,
+                    translates ? settings.translateGPTConfig : settings.gptConfig,
+                    translates ? settings.translationTarget : nil,
+                    settings.mixesUkrainian
+                )
+                if translates {
+                    translation = processed
+                } else {
+                    text = processed
+                }
+            } catch {
+                logger.error("GPT-слой на повторе не отработал: \(error.localizedDescription, privacy: .public)")
+                note = translates
+                    ? "перевода нет: \(error.localizedDescription)"
+                    : "без AI-чистки: \(error.localizedDescription)"
+            }
+        } else if translates {
+            note = "перевод делает ChatGPT — включите AI-чистку в настройках"
+        }
+        if translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+            translation = nil
+            note = note ?? "без перевода: пустой ответ модели"
+        }
+
+        let result: Retranscription
+        if translates {
+            // Перевода нет — прежний перевод в строке остаётся (русскому там не место),
+            // а обновляется только оригинал. В буфер тогда уходит свежий оригинал.
+            let rowText = translation ?? item.text
+            history.replace(id: item.id, text: rowText, original: text)
+            result = Retranscription(text: rowText, original: text, note: note)
+            delivery.copy(translation ?? text)
+        } else {
+            history.replace(id: item.id, text: text)
+            result = Retranscription(text: text, original: nil, note: note)
+            delivery.copy(text)
+        }
         lastOriginal = text
         lastOriginalLanguage = item.language
-        lastTranslation = nil
-        delivery.copy(text)
-        flashState = .inserted
-        publish()
-        return text
+        lastTranslation = translation
+        // Через `flashResult`, а не прямой записью: он не перебивает живую запись и очередь
+        // (оговорка тогда уходит запиской), а оговорку держит дольше, чем «готово».
+        // Обработку повтора снимаем до вспышки — иначе пилюля показала бы «чищу» вместо итога.
+        if pending.isEmpty { processingState = nil }
+        if let note {
+            flashResult(.degraded(note), linger: Self.degradedLinger)
+        } else {
+            flashResult(.inserted, linger: Self.insertedLinger)
+        }
+        flashed = true
+        return result
     }
 }
