@@ -497,6 +497,45 @@
                  type="application/octet-stream"
                  sparkle:edSignature="AfLBqJRIwMJRA9des09yvPpqA93CS5RW2w16uZ5HItjHU5xINZc6kZiQaca7RfRdTpvDfK8c8XeYVW5lL3f7Bw==" length="16921354" />
     </item>
+    <item>
+      <title>0.6.1</title>
+      <pubDate>Fri, 11 Dec 2026 19:42:16 +0100</pubDate>
+      <sparkle:version>22</sparkle:version>
+      <sparkle:shortVersionString>0.6.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+<h3>Новая модель чистки, пробел перед вставкой, вставка в ChatGPT</h3>
+<h3>Чистка на gpt-6.2-sol в режиме Ultrafast</h3>
+<p>Codex сделал gpt-6.2-sol основной моделью, а прежнюю gpt-6-sol пометил устаревшей. На 20</p>
+<p>настоящих диктовках по два прогона новая модель с Ultrafast чистит так же и быстрее:</p>
+<p>обычно за 1,2 с, худший случай 1,8 с, тогда как у прежней изредка бывало 10 с. Если ваш</p>
+<p>тариф не даёт Ultrafast, Cribe сам перейдёт на обычный Fast.</p>
+<h3>Пробел перед текстом, если в поле уже что-то есть</h3>
+<p>Вторая фраза больше не прилипает к первой («…сообщением.А таблицы…»). Если перед курсором</p>
+<p>уже есть текст, Cribe ставит пробел впереди. В пустое поле, после пробела, переноса строки</p>
+<p>или открывающей скобки текст вставляется как раньше. В терминалах — тоже как раньше.</p>
+<h3>Вставка в приложение ChatGPT</h3>
+<p>ChatGPT для Mac не сообщал системе, где курсор, и текст уходил в карточку. Теперь Cribe</p>
+<p>спрашивает само приложение и вставляет в поле.</p>
+<h3>Надёжнее и быстрее</h3>
+<ul>
+<li>Первая диктовка после запуска больше не ждёт загрузки модели, которая ищет речь в записи.</li>
+<li>Короткие «Да», «Ок», «Нет» больше не отбрасываются как «речь не обнаружена».</li>
+<li>Esc во время долгой загрузки модели отменяет диктовку сразу и не перехватывает Esc</li>
+</ul>
+<p>  у других приложений.</p>
+<ul>
+<li>Одна случайная ошибка сервера больше не выключает быстрый режим чистки до перезапуска.</li>
+<li>Если вход в ChatGPT устарел, Cribe обновляет его и повторяет запрос сам.</li>
+<li>«Ещё раз» после неудачной чистки исправляет свою диктовку, а не соседнюю в истории.</li>
+<li>«Распознать заново» в истории теперь тоже чистит текст.</li>
+<li>У переводов в истории сохраняется оригинал.</li>
+</ul>
+      ]]></description>
+      <enclosure url="https://github.com/pnazarovich/cribe/releases/download/v0.6.1/Cribe-0.6.1.zip"
+                 type="application/octet-stream"
+                 sparkle:edSignature="QOW9qVwB9SUQxckgdkQzG61galZRBFiTE/8R4JSbXrFzhyrIhUPeg3F7MUscH7MR+wEbDQnFs+AZVBrrcusdBA==" length="16971881" />
+    </item>
     <!-- NEW-ITEM-ANCHOR: сюда release.sh вставляет свежий <item>. Строку не трогать. -->
   </channel>
 </rss>
