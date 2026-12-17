@@ -154,11 +154,26 @@ Cribe lives in the menu bar at the top of the screen; look for the crab. It has 
 <details>
 <summary><b>Connecting ChatGPT</b></summary>
 
-1. Open [chatgpt.com](https://chatgpt.com), click your avatar → **Settings → Security** and turn on
-   **Enable device code authorization**. It is off by default; in a work account an administrator
-   enables it.
-2. In Cribe click «Подключить ChatGPT», or open «Настройки… → AI → Авторизоваться».
-3. Copy the code, open the confirmation page and enter it there.
+You need a ChatGPT account. First allow sign-in by code in it, then connect Cribe.
+
+**Step 1. Allow sign-in by code** (once):
+
+1. Open [ChatGPT security settings](https://chatgpt.com/settings/security). If the link does not open:
+   your avatar in the bottom-left corner → Settings → Security and login.
+2. Scroll to the very bottom, to the App security section.
+3. Turn on **Enable device code sign-in for Codex, Excel, PowerPoint, and Word**.
+
+The switch is off by default, and without it the code simply will not be accepted. In a work account
+the switch may be missing: an administrator turns it on.
+
+**Step 2. Connect Cribe:**
+
+1. In Cribe click «Подключить ChatGPT» in the setup window, or open «Настройки… → AI →
+   Авторизоваться».
+2. Cribe shows a code. Copy it and click «Открыть страницу подтверждения».
+3. Sign in to ChatGPT if asked and enter the code. A few seconds later Cribe shows «Авторизован».
+
+The code is valid for a few minutes. If it runs out, click «Отмена» and start again.
 
 </details>
 
