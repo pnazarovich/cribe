@@ -30,6 +30,22 @@ just not for the `.app`.
 documented at the top of the file. Releasing a version also builds and signs the Sparkle update
 artifacts — see [docs/releasing.md](docs/releasing.md).
 
+### Signing a local build
+
+By default the app is signed **ad-hoc**, and macOS forgets the microphone and Accessibility
+permissions on every rebuild. With a certificate of your own they stick:
+
+```bash
+security find-identity -v -p codesigning          # find your identity
+SIGN_IDENTITY="Apple Development: Jane Doe (ABCDE12345)" bash scripts/build-app.sh
+```
+
+Put the same string into `.signing-identity` (ignored by git) and the script picks it up by itself.
+
+The bundle identifier is `online.nazarovych.cribe` (in `Info.plist`). Change it to your own if you
+plan to distribute your build: it also names the keychain service, the keychain access group in
+`Release.entitlements` / `Dev.entitlements`, and the `os_log` subsystem.
+
 ### If SwiftPM hangs asking for your keychain password
 
 Sparkle ships as a binary artifact, so SwiftPM downloads an `.xcframework` from GitHub. While
@@ -53,8 +69,8 @@ The download itself needs no credentials — the artifact is a public release as
 | Layer | Path | Rule |
 | --- | --- | --- |
 | Core logic | `Sources/CribeCore/` | No AppKit, no SwiftUI. Anything that can be a pure function is one. |
-| ASR + audio | `Sources/CribeCore/{Audio,ASR}/` | Recording, VAD, WhisperKit engines. |
-| Dictionary | `Sources/CribeCore/Dictionary/` | The three layers: `PromptBuilder`, `ReplacementEngine`, and the GPT prompt. |
+| ASR + audio | `Sources/CribeCore/{Audio,ASR}/` | Recording, VAD, the Parakeet and GigaAM engines and the router between them. |
+| Dictionary | `Sources/CribeCore/Dictionary/` | Local replacements (`ReplacementEngine`) and learning from edits. |
 | GPT | `Sources/CribeCore/GPT/` | API-key and ChatGPT-account auth, `SecretStore`, post-processing. |
 | Pipeline | `Sources/CribeCore/Pipeline/` | `DictationController` — the state machine that wires it all together. |
 | App | `Sources/Cribe/` | Menu bar, HUD panel, dictation cards, dictionary editor. |
