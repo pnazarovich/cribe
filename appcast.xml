@@ -536,6 +536,33 @@
                  type="application/octet-stream"
                  sparkle:edSignature="QOW9qVwB9SUQxckgdkQzG61galZRBFiTE/8R4JSbXrFzhyrIhUPeg3F7MUscH7MR+wEbDQnFs+AZVBrrcusdBA==" length="16971881" />
     </item>
+    <item>
+      <title>0.6.2</title>
+      <pubDate>Thu, 17 Dec 2026 23:49:04 +0100</pubDate>
+      <sparkle:version>23</sparkle:version>
+      <sparkle:shortVersionString>0.6.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+<h3>Словарь не теряется при ручной правке, новая инструкция для ChatGPT</h3>
+<h3>Ручная правка словаря больше не ломает его</h3>
+<p>Если вписать в файл словаря запись без поля `id`, Cribe переставал читать весь словарь, а следующая</p>
+<p>правка в приложении могла его затереть. Теперь новой записи хватает `canonical` и `variants`: `id`</p>
+<p>Cribe выдаёт сам. Если в файле всё же ошибка, перед сохранением из приложения он кладёт ваш файл</p>
+<p>рядом как `dictionary.unreadable-<дата>.json`, так что ничего не пропадает.</p>
+<h3>Подключение ChatGPT по новым настройкам</h3>
+<p>ChatGPT перенёс переключатель входа по коду: теперь он на странице `chatgpt.com/settings/security`,</p>
+<p>в самом низу, в блоке безопасности приложений, и называется «Enable device code sign-in for Codex,</p>
+<p>Excel, PowerPoint, and Word». Подсказки в первой настройке и в «Настройки… → AI» показывают новый путь</p>
+<p>и ведут прямо на эту страницу.</p>
+<h3>Честнее про записи</h3>
+<p>Первая настройка говорила, что запись стирается сразу после вставки. На самом деле по умолчанию на</p>
+<p>диске хранятся три последние записи, чтобы текст можно было распознать заново. Теперь подпись</p>
+<p>говорит так, как настроено у вас.</p>
+      ]]></description>
+      <enclosure url="https://github.com/pnazarovich/cribe/releases/download/v0.6.2/Cribe-0.6.2.zip"
+                 type="application/octet-stream"
+                 sparkle:edSignature="HqB3ske1xUZ811jPP5Z6OeAkDR8fd45wSSzWF7RpoMSVysAPEF6M5sDbro8y0QIb6RleP+d+SLtsFQNFZNKyAw==" length="16976433" />
+    </item>
     <!-- NEW-ITEM-ANCHOR: сюда release.sh вставляет свежий <item>. Строку не трогать. -->
   </channel>
 </rss>
