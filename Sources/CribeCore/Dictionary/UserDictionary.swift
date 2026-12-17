@@ -55,7 +55,44 @@ public final class UserDictionary: @unchecked Sendable {
 
     private static func load(from url: URL) -> [DictionaryEntry]? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode([DictionaryEntry].self, from: data)
+        do {
+            return try JSONDecoder().decode([DictionaryEntry].self, from: data)
+        } catch {
+            // Файл есть, но не разобран — человек ошибся в ручной правке. Без этой строки
+            // в логе причина «правки не применяются» не видна никак.
+            FileHandle.standardError.write(
+                Data("UserDictionary: не удалось прочитать \(url.path): \(error)\n".utf8)
+            )
+            return nil
+        }
+    }
+
+    /// Перед перезаписью нечитаемого файла кладём его копию рядом: иначе первое же
+    /// сохранение из приложения молча уничтожает ручные правки, которые просто
+    /// содержали ошибку. Читаемый файл не копируем — в нём нет ничего, чего нет в памяти.
+    /// Имя с датой, чтобы повторная поломка не затёрла прошлую копию.
+    private func backUpUnreadableFile() throws {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: url.path), Self.load(from: url) == nil else { return }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        let folder = url.deletingLastPathComponent()
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.isEmpty ? "" : ".\(url.pathExtension)"
+
+        var backup = folder.appendingPathComponent("\(base).unreadable-\(stamp)\(ext)")
+        var attempt = 2
+        while manager.fileExists(atPath: backup.path) {
+            backup = folder.appendingPathComponent("\(base).unreadable-\(stamp)-\(attempt)\(ext)")
+            attempt += 1
+        }
+        try manager.copyItem(at: url, to: backup)
+        FileHandle.standardError.write(
+            Data("UserDictionary: нечитаемый словарь сохранён в \(backup.path)\n".utf8)
+        )
     }
 
     private func save(_ entries: [DictionaryEntry]) {
@@ -72,6 +109,8 @@ public final class UserDictionary: @unchecked Sendable {
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
+            // Копия не сделалась — не пишем: потерять сохранение лучше, чем файл человека.
+            try backUpUnreadableFile()
             try data.write(to: url, options: .atomic)
             lastSaveError = nil
         } catch {

@@ -12,6 +12,22 @@ public struct DictionaryEntry: Codable, Equatable, Identifiable, Sendable {
         self.variants = variants
         self.stem = stem
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, canonical, variants, stem
+    }
+
+    /// Словарь правят и руками. `id` нужен только приложению (строки редактора),
+    /// человек его не придумает — без такого запасного пути одна запись без `id`
+    /// делала нечитаемым весь файл. `stem` и `variants` по умолчанию те же, что в `init`.
+    /// `canonical` остаётся обязательным: без него запись бессмысленна.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        canonical = try container.decode(String.self, forKey: .canonical)
+        variants = try container.decodeIfPresent([String].self, forKey: .variants) ?? []
+        stem = try container.decodeIfPresent(Bool.self, forKey: .stem) ?? true
+    }
 }
 
 public let defaultEntries: [DictionaryEntry] = [

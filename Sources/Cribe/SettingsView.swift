@@ -603,14 +603,16 @@ private struct AIPane: View {
     /// и молча ничего не делает. Со стороны это неотличимо от сломанного приложения,
     /// поэтому говорим об этом до ввода кода, а не после.
     private var deviceCodeNote: some View {
-        Text(
-            "Сначала включите в ChatGPT: аватар → Settings → Security → «Enable device "
-                + "code authorization». По умолчанию выключено; в рабочем аккаунте включает "
-                + "администратор."
-        )
-        .font(.caption)
-        .foregroundStyle(.orange)
-        .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Сначала включите вход по коду в самом ChatGPT. " + OnboardingView.deviceCodeSteps)
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            if let url = OnboardingView.chatGPTSecurityURL {
+                Link("Открыть настройки ChatGPT", destination: url)
+                    .font(.caption)
+            }
+        }
     }
 
     // MARK: Аккаунт ChatGPT

@@ -240,13 +240,13 @@ to the Trash. To remove the data as well, delete:
 | Key and ChatGPT sign-in | macOS keychain |
 
 The dictionary is easiest to edit in Cribe itself. It is also plain JSON, and edits from any editor are
-picked up right away. Every entry needs its own `id` (run `uuidgen` to get one), otherwise the file cannot be
-read, so make a copy first:
+picked up right away. A new entry needs only `canonical` and `variants`: Cribe assigns the `id` itself, and
+`stem` is on by default. If the file has a mistake, Cribe cannot read it but will not lose it either: before
+saving the dictionary from the app, it keeps your file next to it as `dictionary.unreadable-<date>.json`.
 
 ```json
 [
   {
-    "id": "3F2504E0-4F89-41D3-9A0C-0305E82C3301",
     "canonical": "GitHub",
     "variants": ["гитхаб", "гіт хаб"],
     "stem": true

@@ -39,7 +39,9 @@ struct OnboardingView: View {
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
     )
     /// Прямой ссылки на раздел Security у ChatGPT нет — ведём на общие настройки.
-    private static let chatGPTSecurityURL = URL(string: "https://chatgpt.com/#settings")
+    /// Прямая ссылка на страницу, где живёт переключатель входа по коду (проверено 2026-12-17).
+    /// Раньше вела на общие настройки, откуда переключатель ещё надо было искать.
+    static let chatGPTSecurityURL = URL(string: "https://chatgpt.com/settings/security")
 
     private var progress: OnboardingProgress {
         OnboardingProgress(
@@ -204,9 +206,26 @@ struct OnboardingView: View {
 
     // MARK: - Микрофон
 
+    /// Подпись следует настройке, а не повторяет её значение по умолчанию: прежний текст
+    /// обещал, что запись стирается после вставки, хотя на диске по умолчанию лежат три
+    /// последние — человек должен знать, что звук его голоса остаётся на компьютере.
+    private var recordingsNote: String {
+        switch settings.keptRecordings {
+        case ...0:
+            return "Записи на диске не хранятся."
+        case 1:
+            return "На диске хранится только последняя запись — чтобы текст можно было распознать заново. Это меняется в настройках."
+        case 3:
+            return "На диске хранятся три последние записи — чтобы текст можно было распознать заново. Это меняется в настройках."
+        default:
+            // Других вариантов в настройках нет, но число могло прийти из старой версии.
+            return "На диске хранятся последние записи (сейчас — \(settings.keptRecordings)), чтобы текст можно было распознать заново. Это меняется в настройках."
+        }
+    }
+
     @ViewBuilder
     private var microphoneBody: some View {
-        caption("Нужен, чтобы слышать вас. Запись живёт до вставки текста и стирается.")
+        caption("Нужен, чтобы слышать вас. \(recordingsNote)")
         if micStatus == .denied || micStatus == .restricted {
             caption("Доступ отклонён — включите Cribe в списке System Settings.")
             settingsButton(Self.microphoneSettingsURL, big: true)
@@ -349,6 +368,15 @@ struct OnboardingView: View {
     /// просто не подтверждается — страница принимает его и молчит. Со стороны это выглядит
     /// как «приложение не работает», поэтому предупреждаем ДО того, как человек начнёт
     /// вводить код, а не после. У рабочих аккаунтов галочку включает администратор.
+    /// Где переключатель и как он называется. ChatGPT переложил его: прежний путь
+    /// «Settings → Security → Enable device code authorization» больше не находится.
+    /// Название — на языке интерфейса ChatGPT, поэтому английское приводим как ориентир.
+    static let deviceCodeSteps =
+        "Откройте настройки ChatGPT, раздел безопасности и входа, и в самом низу, в блоке "
+        + "безопасности приложений, включите вход по коду устройства для Codex, Excel, "
+        + "PowerPoint и Word (по-английски — «Enable device code sign-in»). По умолчанию он "
+        + "выключен, и без него код не подтвердится. В рабочем аккаунте его включает администратор."
+
     @ViewBuilder
     private var deviceCodeWarning: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -359,11 +387,7 @@ struct OnboardingView: View {
             .font(.callout.weight(.medium))
             .foregroundStyle(.orange)
 
-            caption(
-                "chatgpt.com → аватар → Settings → Security → «Enable device code "
-                    + "authorization». По умолчанию она выключена, и без неё код "
-                    + "не подтвердится. В рабочем аккаунте её включает администратор."
-            )
+            caption(Self.deviceCodeSteps)
             if let url = Self.chatGPTSecurityURL {
                 Link("Открыть настройки ChatGPT", destination: url)
                     .font(.callout)
